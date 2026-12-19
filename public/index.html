@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MCQ practice</title>
+<meta name="description" content="Practise multiple-choice questions by subject and module, with instant explanations and progress tracking.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231240e0'/%3E%3Cpath d='M9 16.5l4.5 4.5L23 11' stroke='white' stroke-width='3.2' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+</head>
+<body>
+
+<!-- ============ Sign in ============ -->
+<section id="auth" class="hide">
+  <div class="authCard">
+    <h1 class="appName">MCQ practice</h1>
+    <p class="mute">Practise a few questions after every lecture. Track what you know.</p>
+    <div class="tabs" role="tablist">
+      <button type="button" role="tab" id="tLogin" aria-selected="true">Log in</button>
+      <button type="button" role="tab" id="tSign" aria-selected="false">Create account</button>
+    </div>
+    <form id="fAuth" novalidate>
+      <label id="lName" class="hide">Your name<input id="aName" autocomplete="name" maxlength="100"></label>
+      <label>Email<input id="aEmail" type="email" autocomplete="email" required></label>
+      <label>Password<input id="aPass" type="password" autocomplete="current-password" required minlength="8"></label>
+      <label id="lCode" class="hide">Sign-up code from your mentor<input id="aCode" autocomplete="off"></label>
+      <p id="aErr" class="err" role="alert"></p>
+      <button class="pri wide" id="aGo" type="submit">Log in</button>
+    </form>
+    <p class="small mute" id="aHint">Forgot your password? Ask your mentor to reset it.</p>
+  </div>
+</section>
+
+<!-- ============ App shell ============ -->
+<div id="shell" class="hide">
+  <header id="top">
+    <button type="button" id="bMenu" class="ghost" aria-label="Show folders">Menu</button>
+    <a href="#" class="appName" id="home">MCQ practice</a>
+    <span id="today" class="todayChip" title="Questions answered today"></span>
+    <span class="sp"></span>
+    <label id="mgrW" class="switch hide"><input type="checkbox" id="mgr"><span>Manager view</span></label>
+    <a href="#students" id="lStu" class="ghost btn hide">Learners</a>
+    <a href="#account" class="ghost btn">Account</a>
+  </header>
+  <div id="body">
+    <aside id="side" aria-label="Folders and practice sets">
+      <div class="sideTools">
+        <input type="search" id="tf" placeholder="Search sets" aria-label="Search practice sets">
+        <button type="button" id="bAddRoot" class="hide" title="New top-level folder">+ Folder</button>
+      </div>
+      <nav id="tree"></nav>
+    </aside>
+    <main id="main" tabindex="-1"></main>
+  </div>
+</div>
+
+<!-- ============ Practice ============ -->
+<section id="prac" class="hide" aria-label="Practice session">
+  <div class="ph"><span id="pPath"></span><span id="pScore" class="small"></span><button id="pExit" type="button" class="ghost">End session</button></div>
+  <div class="pbarW"><div id="pBar"></div></div>
+  <div class="pBody">
+    <div id="pCard">
+      <div class="pNo"><span id="pIdx"></span><span id="pRec"></span></div>
+      <p id="pQ"></p>
+      <div id="pOpts"></div>
+      <div id="pEx" class="hide"></div>
+      <div class="pnav"><span class="small mute kbd">Keys: A–F to answer, Enter for next</span><button id="pNext" class="pri hide" type="button">Next question</button></div>
+    </div>
+    <div id="pDone" class="hide">
+      <h2>Session done</h2>
+      <div class="big" id="dPct"></div>
+      <p id="dTxt" class="mute"></p>
+      <div class="row center"><button id="dRetry" class="pri" type="button">Retry the ones I missed</button><button id="dBack" type="button">Back</button></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ Dialog ============ -->
+<div id="ov" class="hide" role="dialog" aria-modal="true" aria-labelledby="dlgH">
+  <div class="dlg"><h2 id="dlgH"></h2><div id="dlgB"></div></div>
+</div>
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" defer></script>
+<script src="app.js" defer></script>
+</body>
+</html>

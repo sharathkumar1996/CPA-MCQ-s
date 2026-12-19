@@ -1,0 +1,18 @@
+{
+  "name": "cpa-mcq",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "MCQ practice LMS: nested folders, Excel question upload, progress tracking. Netlify + Neon.",
+  "scripts": {
+    "local": "node scripts/local.mjs",
+    "test": "node scripts/test.mjs"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@neondatabase/serverless": "^1.0.1"
+  },
+  "devDependencies": {
+    "pg": "^8.13.1"
+  }
+}

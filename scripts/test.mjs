@@ -1,0 +1,80 @@
+// API smoke test against a throwaway Postgres database (it wipes the tables first).
+//   TEST_DATABASE_URL=postgres://... npm test
+import pg from 'pg';
+import assert from 'node:assert/strict';
+import { handle } from '../server/app.mjs';
+
+const pool = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
+const db = { q: async (t, p = []) => (await pool.query(t, p)).rows };
+const env = { SESSION_SECRET: 'test-secret-test-secret-123', ADMIN_EMAILS: 'admin@x.com', SIGNUP_CODE: 'CODE1' };
+await pool.query('DROP TABLE IF EXISTS daily, attempts, questions, sets, folders, users CASCADE');
+
+function client() {
+  let ck = '';
+  return async (method, path, body) => {
+    const r = await handle(new Request('http://t/api' + path, { method, headers: { 'content-type': 'application/json', cookie: ck }, body: body ? JSON.stringify(body) : undefined }), db, env);
+    const sc = r.headers.get('set-cookie'); if (sc) ck = sc.split(';')[0];
+    return { s: r.status, j: await r.json() };
+  };
+}
+const A = client(), S = client();
+let r;
+r = await A('POST', '/auth/signup', { email: 'Admin@x.com', password: 'longpassword', name: 'Admin' }); assert.equal(r.s, 200, JSON.stringify(r.j));
+r = await S('POST', '/auth/signup', { email: 's@x.com', password: 'longpassword' }); assert.equal(r.s, 403);
+r = await S('POST', '/auth/signup', { email: 's@x.com', password: 'longpassword', code: 'CODE1' }); assert.equal(r.s, 200);
+r = await A('GET', '/me'); assert.equal(r.j.me.role, 'admin');
+r = await S('GET', '/me'); assert.equal(r.j.me.role, 'student');
+
+// tree: Part-3 > Ch-1 > set
+const p3 = (await A('POST', '/folders', { name: 'Part-3' })).j.folder;
+const ch1 = (await A('POST', '/folders', { name: 'Ch-1', parent_id: p3.id })).j.folder;
+r = await A('PATCH', '/folders/' + p3.id, { parent_id: ch1.id }); assert.equal(r.s, 400, 'cycle refused');
+r = await S('POST', '/folders', { name: 'x' }); assert.equal(r.s, 403);
+const set = (await A('POST', '/sets', { folder_id: ch1.id, title: 'Unit-1 Tax Return Preparer', shuffle_q: false })).j.set;
+r = await A('POST', `/sets/${set.id}/import`, { mode: 'append', questions: [
+  { q: 'Q1', o: ['a', 'b', 'c'], a: 0, e: 'because' },
+  { q: 'Q2', o: ['a', 'b'], a: 1 },
+  { q: 'Q3', o: ['a', 'b', 'c', 'd'], a: 3 }] });
+assert.equal(r.j.added, 3);
+r = await A('POST', `/sets/${set.id}/import`, { mode: 'append', questions: [{ q: 'bad', o: ['a'], a: 0 }] }); assert.equal(r.s, 400);
+
+// unpublished: student sees nothing
+r = await S('GET', '/tree'); assert.equal(r.j.sets.length, 0);
+r = await S('GET', `/practice?set=${set.id}`); assert.equal(r.j.items.length, 0);
+await A('PATCH', '/sets/' + set.id, { published: true });
+r = await S('GET', '/tree'); assert.equal(r.j.sets[0].total, 3);
+r = await S('GET', `/practice?set=${set.id}&pick=new&size=10`); assert.deepEqual(r.j.items.map((i) => i.q), ['Q1', 'Q2', 'Q3'], 'kept order');
+const [q1, q2] = r.j.items;
+r = await S('POST', '/answer', { question_id: q1.id, choice: 0, day: new Date().toISOString().slice(0, 10) }); assert.equal(r.j.correct, true);
+r = await S('POST', '/answer', { question_id: q2.id, choice: 0 }); assert.equal(r.j.correct, false);
+r = await S('GET', '/tree'); assert.equal(r.j.sets[0].attempted, 2); assert.equal(r.j.sets[0].correct, 1);
+assert.equal(Object.values(r.j.daily)[0], 2);
+r = await S('GET', `/practice?folder=${p3.id}&pick=wrong`); assert.deepEqual(r.j.items.map((i) => i.q), ['Q2']);
+r = await S('GET', `/practice?folder=${p3.id}&pick=new&size=1`); assert.deepEqual(r.j.items.map((i) => i.q), ['Q3']);
+
+// edit question: answer change resets attempts on it
+r = await A('PATCH', '/questions/' + q2.id, { q: 'Q2 edited', o: ['a', 'b'], a: 0 }); assert.equal(r.s, 200);
+r = await S('GET', '/tree'); assert.equal(r.j.sets[0].attempted, 1);
+
+// replace import
+r = await A('POST', `/sets/${set.id}/import`, { mode: 'replace', questions: [{ q: 'N1', o: ['x', 'y'], a: 1 }] });
+r = await A('GET', `/sets/${set.id}/questions`); assert.deepEqual(r.j.questions.map((q) => q.q), ['N1']);
+
+// admin users + reset
+r = await A('GET', '/admin/users'); assert.equal(r.j.users.length, 2);
+const sid = r.j.users.find((u) => u.role === 'student').id;
+const tmp = (await A('POST', `/admin/users/${sid}/reset`, {})).j.password;
+const S2 = client();
+r = await S2('POST', '/auth/login', { email: 's@x.com', password: tmp }); assert.equal(r.s, 200);
+await A('PATCH', `/admin/users/${sid}`, { active: false });
+r = await S2('GET', '/me'); assert.equal(r.s, 401);
+r = await S2('POST', '/auth/login', { email: 's@x.com', password: tmp }); assert.equal(r.s, 403);
+
+// settings + cascade delete
+r = await A('PATCH', '/me', { goal: 30, mastery: 90 }); assert.equal(r.j.me.goal, 30);
+r = await A('PATCH', '/me', { goal: 0 }); assert.equal(r.s, 400);
+await A('DELETE', '/folders/' + p3.id);
+r = await A('GET', '/tree'); assert.equal(r.j.folders.length + r.j.sets.length, 0);
+r = await client()('GET', '/tree'); assert.equal(r.s, 401);
+console.log('All API tests passed');
+await pool.end();

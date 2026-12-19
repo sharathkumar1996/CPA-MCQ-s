@@ -1,0 +1,604 @@
+'use strict';
+{
+/* ================= helpers ================= */
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const ds = (d) => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+const today = () => ds(new Date());
+const nat = (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
+const pct = (a, b) => (b ? Math.round((a / b) * 100) : 0);
+const L = 'ABCDEF';
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem('mcq.' + k); return v ? JSON.parse(v) : d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('mcq.' + k, JSON.stringify(v)); } catch { /* ignore */ } },
+};
+let toastT;
+function toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), 3500); }
+
+async function api(method, path, body) {
+  let r;
+  try {
+    r = await fetch('/api' + path, { method, credentials: 'same-origin', headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+  } catch { throw new Error('Can\'t reach the server. Check your connection.'); }
+  let j = {};
+  try { j = await r.json(); } catch { /* empty */ }
+  if (r.status === 401 && !path.startsWith('/auth')) { showAuth(); throw new Error(j.error || 'Please log in'); }
+  if (!r.ok) throw new Error(j.error || 'Request failed (' + r.status + ')');
+  return j;
+}
+
+/* ================= state ================= */
+let CFG = { appName: 'MCQ practice', signupCode: false };
+let ME = null, FOLDERS = [], SETS = [], DAILY = {};
+let MGR = false;
+let OPEN = new Set(LS.get('open', []));
+let KIDS = {}, SETS_IN = {}, FBY = {}, SBY = {};
+
+function index() {
+  KIDS = {}; SETS_IN = {}; FBY = {}; SBY = {};
+  const ord = (a, b) => a.sort - b.sort || nat(a.name ?? a.title, b.name ?? b.title);
+  FOLDERS.forEach((f) => { FBY[f.id] = f; (KIDS[f.parent_id ?? 0] ??= []).push(f); });
+  SETS.forEach((s) => { SBY[s.id] = s; (SETS_IN[s.folder_id] ??= []).push(s); });
+  Object.values(KIDS).forEach((a) => a.sort(ord));
+  Object.values(SETS_IN).forEach((a) => a.sort(ord));
+}
+const isAdmin = () => ME?.role === 'admin';
+const mgrOn = () => isAdmin() && MGR;
+
+function sst(s) {
+  const n = s.total, att = s.attempted, ok = s.correct;
+  return { n, att, ok, wrong: att - ok, sets: 1, mast: n > 0 && att === n && (ok / n) * 100 >= ME.mastery ? 1 : 0 };
+}
+function agg(fid) {
+  const r = { n: 0, att: 0, ok: 0, wrong: 0, sets: 0, mast: 0 };
+  const add = (x) => { for (const k in r) r[k] += x[k]; };
+  (SETS_IN[fid] || []).forEach((s) => add(sst(s)));
+  (KIDS[fid] || []).forEach((f) => add(agg(f.id)));
+  return r;
+}
+function allAgg() { const r = { n: 0, att: 0, ok: 0, wrong: 0, sets: 0, mast: 0 }; (KIDS[0] || []).forEach((f) => { const a = agg(f.id); for (const k in r) r[k] += a[k]; }); return r; }
+const visibleFolder = (f) => mgrOn() || agg(f.id).sets > 0;
+function pathOf(fid) { const p = []; let f = FBY[fid]; while (f) { p.unshift(f); f = FBY[f.parent_id]; } return p; }
+function streak() {
+  let n = 0; const d = new Date();
+  if ((DAILY[ds(d)] || 0) < ME.goal) d.setDate(d.getDate() - 1);
+  while ((DAILY[ds(d)] || 0) >= ME.goal) { n++; d.setDate(d.getDate() - 1); }
+  return n;
+}
+
+async function load() {
+  const j = await api('GET', '/tree');
+  ME = j.me; FOLDERS = j.folders; SETS = j.sets; DAILY = j.daily;
+  index();
+}
+
+/* ================= auth ================= */
+let signup = false;
+function setTab(s) {
+  signup = s;
+  $('tLogin').setAttribute('aria-selected', !s); $('tSign').setAttribute('aria-selected', s);
+  $('lName').classList.toggle('hide', !s); $('lCode').classList.toggle('hide', !s || !CFG.signupCode);
+  $('aGo').textContent = s ? 'Create account' : 'Log in';
+  $('aPass').autocomplete = s ? 'new-password' : 'current-password';
+  $('aErr').textContent = '';
+}
+function showAuth() { $('shell').classList.add('hide'); $('prac').classList.add('hide'); $('auth').classList.remove('hide'); }
+$('tLogin').onclick = () => setTab(false);
+$('tSign').onclick = () => setTab(true);
+$('fAuth').onsubmit = async (e) => {
+  e.preventDefault();
+  $('aErr').textContent = ''; $('aGo').disabled = true;
+  try {
+    const b = { email: $('aEmail').value, password: $('aPass').value };
+    if (signup) { b.name = $('aName').value; b.code = $('aCode').value; }
+    await api('POST', signup ? '/auth/signup' : '/auth/login', b);
+    $('aPass').value = '';
+    await enter();
+  } catch (err) { $('aErr').textContent = err.message; }
+  $('aGo').disabled = false;
+};
+
+async function enter() {
+  await load();
+  $('auth').classList.add('hide'); $('shell').classList.remove('hide');
+  $('mgrW').classList.toggle('hide', !isAdmin()); $('lStu').classList.toggle('hide', !isAdmin());
+  MGR = isAdmin() && LS.get('mgr', true);
+  $('mgr').checked = MGR;
+  render();
+}
+
+/* ================= render: header + tree ================= */
+function render() {
+  $('bAddRoot').classList.toggle('hide', !mgrOn());
+  const t = DAILY[today()] || 0, st = streak();
+  $('today').textContent = 'Today ' + t + '/' + ME.goal + (st ? ' · ' + st + '-day streak' : '');
+  renderTree(); route();
+}
+
+let TF = '';
+function renderTree() {
+  const cur = location.hash;
+  const q = TF.toLowerCase();
+  const match = (s) => !q || s.title.toLowerCase().includes(q);
+  const branch = (pid) => {
+    const fs = (KIDS[pid] || []).filter(visibleFolder);
+    const ss = pid ? (SETS_IN[pid] || []).filter(match) : [];
+    let h = '';
+    for (const f of fs) {
+      const inner = branch(f.id);
+      if (q && !inner) continue;
+      const open = q || OPEN.has(f.id);
+      const a = agg(f.id);
+      h += '<li><div class="tn' + (cur === '#f-' + f.id ? ' cur' : '') + '"><button type="button" class="car" data-tog="' + f.id + '" aria-expanded="' + !!open + '" aria-label="Open or close ' + esc(f.name) + '"></button>'
+        + '<a href="#f-' + f.id + '" class="nm" style="color:inherit;text-decoration:none">' + esc(f.name) + '</a><span class="pct">' + (a.n ? pct(a.att, a.n) + '%' : '') + '</span></div>'
+        + (open && inner ? '<ul>' + inner + '</ul>' : '') + '</li>';
+    }
+    for (const s of ss) {
+      const x = sst(s);
+      h += '<li><a href="#s-' + s.id + '" class="tn' + (cur === '#s-' + s.id ? ' cur' : '') + (s.published ? '' : ' draftSet') + '">'
+        + '<span class="ring' + (x.mast ? ' done' : '') + '" style="--p:' + pct(x.att, x.n) + '" aria-hidden="true"></span><span class="nm">' + esc(s.title) + (s.published ? '' : ' (draft)') + '</span></a></li>';
+    }
+    return h;
+  };
+  const h = branch(0);
+  $('tree').innerHTML = h ? '<ul>' + h + '</ul>' : '<p class="small mute" style="padding:8px">' + (q ? 'No sets match.' : mgrOn() ? 'No folders yet. Add one with + Folder.' : 'Nothing published yet.') + '</p>';
+}
+$('tree').onclick = (e) => {
+  const t = e.target.closest('[data-tog]');
+  if (t) { const id = +t.dataset.tog; OPEN.has(id) ? OPEN.delete(id) : OPEN.add(id); LS.set('open', [...OPEN]); renderTree(); return; }
+  if (e.target.closest('a')) document.body.classList.remove('menu');
+};
+$('tf').oninput = (e) => { TF = e.target.value.trim(); renderTree(); };
+$('bMenu').onclick = () => document.body.classList.toggle('menu');
+$('mgr').onchange = (e) => { MGR = e.target.checked; LS.set('mgr', MGR); render(); };
+$('bAddRoot').onclick = () => newFolder(null);
+
+/* ================= routing ================= */
+addEventListener('hashchange', () => { document.body.classList.remove('menu'); if (ME) { renderTree(); route(); } });
+$('main').addEventListener('pointerdown', () => document.body.classList.remove('menu'));
+function route() {
+  const h = location.hash.slice(1);
+  let m;
+  if ((m = h.match(/^f-(\d+)$/)) && FBY[m[1]]) { pathOf(+m[1]).forEach((f) => OPEN.add(f.id)); viewFolder(+m[1]); }
+  else if ((m = h.match(/^s-(\d+)$/)) && SBY[m[1]]) { pathOf(SBY[m[1]].folder_id).forEach((f) => OPEN.add(f.id)); viewSet(+m[1]); }
+  else if (h === 'students' && isAdmin()) viewStudents();
+  else if (h === 'account') viewAccount();
+  else viewHome();
+  $('main').scrollTop = 0;
+}
+
+/* ================= views ================= */
+function statsHtml(a, scope) {
+  const t = DAILY[today()] || 0, st = streak();
+  return '<div class="stats">'
+    + '<div class="st"><div class="lab">Questions attempted</div><div class="num">' + pct(a.att, a.n) + '%</div><div class="bar"><i style="width:' + pct(a.att, a.n) + '%"></i></div><div class="sub">' + a.att + ' of ' + a.n + scope + '</div></div>'
+    + '<div class="st"><div class="lab">Accuracy (latest try)</div><div class="num">' + (a.att ? pct(a.ok, a.att) + '%' : '–') + '</div><div class="bar g"><i style="width:' + pct(a.ok, a.att) + '%"></i></div><div class="sub">' + (a.att ? a.ok + ' right, ' + a.wrong + ' to revisit' : 'Answer a few to see this') + '</div></div>'
+    + '<div class="st"><div class="lab">Sets mastered</div><div class="num">' + a.mast + '</div><div class="bar g"><i style="width:' + pct(a.mast, a.sets) + '%"></i></div><div class="sub">of ' + a.sets + (a.sets === 1 ? ' set' : ' sets') + ' (≥' + ME.mastery + '%)</div></div>'
+    + '<div class="st"><div class="lab">Today</div><div class="num">' + t + ' / ' + ME.goal + '</div><div class="bar"><i style="width:' + Math.min(100, pct(t, ME.goal)) + '%"></i></div><div class="sub">' + (t >= ME.goal ? 'Goal met. ' : '') + 'Streak: ' + st + (st === 1 ? ' day' : ' days') + '</div></div></div>';
+}
+function goBar(kind, id, a) {
+  const size = LS.get('size', '20'), pick = LS.get('pick', 'new');
+  return '<div class="go"><label>Questions<select id="gSize">' + [['10', '10'], ['20', '20'], ['50', '50'], ['0', 'All']].map(([v, t]) => '<option value="' + v + '"' + (v === size ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>'
+    + '<label>Pick<select id="gPick">' + [['new', 'New first'], ['wrong', 'Mistakes only'], ['all', 'All']].map(([v, t]) => '<option value="' + v + '"' + (v === pick ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>'
+    + '<span class="sp"></span><button type="button" id="gWrong"' + (a.wrong ? '' : ' disabled') + '>Mistakes (' + a.wrong + ')</button>'
+    + '<button type="button" class="pri" id="gGo" data-kind="' + kind + '" data-id="' + id + '"' + (a.n ? '' : ' disabled') + '>Practise' + (kind === 'folder' ? ' this folder' : kind === 'all' ? ' everything' : '') + '</button></div>';
+}
+function bindGo() {
+  const g = $('gGo'); if (!g) return;
+  $('gSize').onchange = (e) => LS.set('size', e.target.value);
+  $('gPick').onchange = (e) => LS.set('pick', e.target.value);
+  const run = (pick) => startPractice(g.dataset.kind, +g.dataset.id, pick, +$('gSize').value);
+  g.onclick = () => run($('gPick').value);
+  $('gWrong').onclick = () => run('wrong');
+}
+function crumbs(fid, extra) {
+  const p = pathOf(fid);
+  return '<div class="crumb"><a href="#">Home</a>' + p.map((f) => ' / <a href="#f-' + f.id + '">' + esc(f.name) + '</a>').join('') + (extra ? ' / <span>' + esc(extra) + '</span>' : '') + '</div>';
+}
+function childCards(fid) {
+  const fs = (KIDS[fid ?? 0] || []).filter(visibleFolder), ss = fid ? (SETS_IN[fid] || []).filter((s) => mgrOn() || s.published) : [];
+  const mv = (kind, id, i, len) => mgrOn() ? '<span class="mv"><button type="button" class="sm" data-mv="' + kind + ':' + id + ':-1"' + (i ? '' : ' disabled') + ' aria-label="Move up">↑</button><button type="button" class="sm" data-mv="' + kind + ':' + id + ':1"' + (i < len - 1 ? '' : ' disabled') + ' aria-label="Move down">↓</button></span>' : '';
+  let h = '';
+  if (fs.length) {
+    h += '<div class="cards">' + fs.map((f, i) => {
+      const a = agg(f.id);
+      return '<div class="card"><div class="top"><span class="ic">Folder</span><a class="tt" href="#f-' + f.id + '" style="color:inherit">' + esc(f.name) + '</a>' + mv('f', f.id, i, fs.length) + '</div>'
+        + '<div class="bar' + (a.sets && a.mast === a.sets ? ' g' : '') + '"><i style="width:' + pct(a.att, a.n) + '%"></i></div>'
+        + '<div class="meta"><span>' + a.sets + ' sets · ' + a.att + '/' + a.n + ' attempted</span><span>' + (a.att ? pct(a.ok, a.att) + '% accuracy' : 'Not started') + '</span></div></div>';
+    }).join('') + '</div>';
+  }
+  if (ss.length) {
+    h += (fs.length ? '<h2 class="sec">Practice sets</h2>' : '') + '<div class="cards">' + ss.map((s, i) => {
+      const x = sst(s);
+      return '<div class="card"><div class="top"><span class="ic">Set</span><a class="tt" href="#s-' + s.id + '" style="color:inherit">' + esc(s.title) + '</a>' + (x.mast ? '<span class="tag ok">Mastered</span>' : '') + (s.published ? '' : '<span class="tag draft">Draft</span>') + mv('s', s.id, i, ss.length) + '</div>'
+        + '<div class="bar' + (x.mast ? ' g' : '') + '"><i style="width:' + pct(x.att, x.n) + '%"></i></div>'
+        + '<div class="meta"><span>' + x.att + '/' + x.n + ' attempted</span><span>' + (x.att ? pct(x.ok, x.att) + '% accuracy' : 'Not started') + '</span></div></div>';
+    }).join('') + '</div>';
+  }
+  return h;
+}
+function bindMoves(fid) {
+  $('main').querySelectorAll('[data-mv]').forEach((b) => b.onclick = async () => {
+    const [k, id, d] = b.dataset.mv.split(':');
+    const list = k === 'f' ? (KIDS[fid ?? 0] || []).filter(visibleFolder) : (SETS_IN[fid] || []).filter((s) => mgrOn() || s.published);
+    const i = list.findIndex((x) => x.id === +id), j = i + +d;
+    if (j < 0 || j >= list.length) return;
+    [list[i], list[j]] = [list[j], list[i]];
+    try {
+      for (let n = 0; n < list.length; n++) if (list[n].sort !== n + 1) { await api('PATCH', (k === 'f' ? '/folders/' : '/sets/') + list[n].id, { sort: n + 1 }); list[n].sort = n + 1; }
+      index(); render();
+    } catch (e) { toast(e.message); }
+  });
+}
+
+function viewHome() {
+  const a = allAgg();
+  let h = '<div class="vh"><h1>Hi ' + esc(ME.name || '') + '</h1></div>';
+  const kids = (KIDS[0] || []).filter(visibleFolder);
+  if (!kids.length) {
+    h += '<div class="empty"><h2>' + (mgrOn() ? 'Build your course' : 'Nothing to practise yet') + '</h2><p class="mute">'
+      + (mgrOn() ? 'Create a folder for each subject, add subfolders for modules or chapters as deep as you like, then add practice sets and upload their questions from Excel.' : isAdmin() ? 'Turn on Manager view to add folders and practice sets.' : 'Your mentor hasn\'t published any practice sets yet. Check back soon.')
+      + '</p>' + (mgrOn() ? '<button type="button" class="pri" id="hNew">+ New folder</button>' : '') + '</div>';
+    $('main').innerHTML = h;
+    $('hNew') && ($('hNew').onclick = () => newFolder(null));
+    return;
+  }
+  h += statsHtml(a, ' questions') + goBar('all', 0, a);
+  if (mgrOn()) h += '<div class="row" style="margin-bottom:14px"><button type="button" id="hNew">+ New top-level folder</button></div>';
+  h += childCards(null);
+  $('main').innerHTML = h;
+  bindGo(); bindMoves(null);
+  $('hNew') && ($('hNew').onclick = () => newFolder(null));
+}
+
+function viewFolder(fid) {
+  const f = FBY[fid], a = agg(fid);
+  let h = crumbs(f.parent_id, f.name);
+  h += '<div class="vh"><h1>' + esc(f.name) + '</h1></div>';
+  if (mgrOn()) {
+    h += '<div class="mgr"><h3>Manager view</h3><div class="row"><button type="button" id="mSub">+ Subfolder</button><button type="button" id="mSet">+ Practice set</button><button type="button" id="mRen">Rename</button><button type="button" id="mMove">Move</button><button type="button" class="danger" id="mDel">Delete folder</button></div></div>';
+  }
+  h += statsHtml(a, ' in this folder') + goBar('folder', fid, a);
+  const kids = childCards(fid);
+  h += kids || '<div class="empty"><p class="mute">' + (mgrOn() ? 'This folder is empty. Add a subfolder or a practice set above.' : 'Nothing published here yet.') + '</p></div>';
+  $('main').innerHTML = h;
+  bindGo(); bindMoves(fid);
+  if (mgrOn()) {
+    $('mSub').onclick = () => newFolder(fid);
+    $('mSet').onclick = () => newSet(fid);
+    $('mRen').onclick = () => form('Rename folder', [{ id: 'name', label: 'Folder name', value: f.name }], 'Save', async (v) => { await api('PATCH', '/folders/' + fid, { name: v.name }); });
+    $('mMove').onclick = () => form('Move "' + f.name + '"', [{ id: 'to', label: 'Put it inside', type: 'select', options: [['', 'Top level'], ...folderOptions(fid)], value: String(f.parent_id ?? '') }], 'Move', async (v) => { await api('PATCH', '/folders/' + fid, { parent_id: v.to ? +v.to : null }); });
+    $('mDel').onclick = () => confirmDo('Delete "' + f.name + '"?', 'This deletes the folder with all its subfolders, ' + a.sets + ' practice sets and ' + a.n + ' questions, plus everyone\'s progress on them. This can\'t be undone.', 'Delete folder', async () => { await api('DELETE', '/folders/' + fid); location.hash = f.parent_id ? '#f-' + f.parent_id : '#'; });
+  }
+}
+function folderOptions(exclude) {
+  const out = [];
+  const walk = (pid, depth) => (KIDS[pid] || []).forEach((f) => { if (f.id === exclude) return; out.push([String(f.id), '\u00a0\u00a0'.repeat(depth) + f.name]); walk(f.id, depth + 1); });
+  walk(0, 0); return out;
+}
+
+let QCACHE = {};
+async function viewSet(sid) {
+  const s = SBY[sid], x = sst(s);
+  let h = crumbs(s.folder_id, s.title) + '<div class="vh"><h1>' + esc(s.title) + '</h1>' + (x.mast ? '<span class="tag ok">Mastered</span>' : '') + (s.published ? '' : '<span class="tag draft">Draft: students can\'t see this</span>') + '</div>';
+  if (s.description) h += '<p class="desc">' + esc(s.description) + '</p>';
+  h += statsHtml(x, ' in this set') + goBar('set', sid, x);
+  if (mgrOn()) {
+    h += '<div class="mgr"><h3>Manager view</h3>'
+      + '<div class="row"><label class="chk"><input type="checkbox" id="mPub"' + (s.published ? ' checked' : '') + '> Published (students can see it)</label></div>'
+      + '<div class="row"><label class="chk"><input type="checkbox" id="mShQ"' + (s.shuffle_q ? ' checked' : '') + '> Shuffle questions</label><label class="chk"><input type="checkbox" id="mShO"' + (s.shuffle_o ? ' checked' : '') + '> Shuffle answer options</label></div>'
+      + '<div class="row"><button type="button" class="pri" id="mUp">Upload Excel</button><button type="button" id="mAdd">+ Add question</button><button type="button" id="mEd">Edit title</button><button type="button" id="mMove">Move</button><button type="button" class="danger" id="mDel">Delete set</button></div></div>'
+      + '<h2 class="sec">Questions (' + s.total + ')</h2><div id="qlist" class="qlist"><p class="mute">Loading…</p></div>';
+  }
+  $('main').innerHTML = h;
+  bindGo();
+  if (!mgrOn()) return;
+  const patch = async (b) => { try { Object.assign(s, (await api('PATCH', '/sets/' + sid, b)).set); index(); render(); } catch (e) { toast(e.message); } };
+  $('mPub').onchange = (e) => patch({ published: e.target.checked });
+  $('mShQ').onchange = (e) => patch({ shuffle_q: e.target.checked });
+  $('mShO').onchange = (e) => patch({ shuffle_o: e.target.checked });
+  $('mUp').onclick = () => uploadDlg(sid);
+  $('mAdd').onclick = () => editQ(sid, null);
+  $('mEd').onclick = () => form('Edit practice set', [{ id: 'title', label: 'Title', value: s.title }, { id: 'description', label: 'Description (optional)', type: 'textarea', value: s.description }], 'Save', async (v) => { await api('PATCH', '/sets/' + sid, v); });
+  $('mMove').onclick = () => form('Move "' + s.title + '"', [{ id: 'to', label: 'Put it in folder', type: 'select', options: folderOptions(-1), value: String(s.folder_id) }], 'Move', async (v) => { await api('PATCH', '/sets/' + sid, { folder_id: +v.to }); });
+  $('mDel').onclick = () => confirmDo('Delete "' + s.title + '"?', 'This deletes its ' + s.total + ' questions and everyone\'s progress on them. This can\'t be undone.', 'Delete set', async () => { await api('DELETE', '/sets/' + sid); location.hash = '#f-' + s.folder_id; });
+  try {
+    const { questions } = await api('GET', '/sets/' + sid + '/questions');
+    QCACHE[sid] = questions;
+    if (location.hash !== '#s-' + sid || !$('qlist')) return;
+    $('qlist').innerHTML = questions.length ? questions.map((q, i) => '<div class="qi"><p><strong>' + (i + 1) + '.</strong> ' + esc(q.q) + '</p><ol>' + q.o.map((o, k) => '<li' + (k === q.a ? ' class="ans"' : '') + '>' + esc(o) + '</li>').join('') + '</ol>'
+      + (q.e ? '<div class="ex">' + esc(q.e) + '</div>' : '') + '<div class="row"><button type="button" class="sm" data-eq="' + q.id + '">Edit</button><button type="button" class="sm danger" data-dq="' + q.id + '">Delete</button></div></div>').join('')
+      : '<div class="empty"><p class="mute">No questions yet. Upload an Excel file or add them one by one.</p></div>';
+    $('qlist').onclick = (e) => {
+      const ed = e.target.closest('[data-eq]'), dq = e.target.closest('[data-dq]');
+      if (ed) editQ(sid, questions.find((q) => q.id === +ed.dataset.eq));
+      if (dq) confirmDo('Delete this question?', 'It will be removed with everyone\'s progress on it.', 'Delete', async () => { await api('DELETE', '/questions/' + dq.dataset.dq); });
+    };
+  } catch (e) { $('qlist').innerHTML = '<p class="err">' + esc(e.message) + '</p>'; }
+}
+
+async function viewStudents() {
+  $('main').innerHTML = '<div class="vh"><h1>Learners</h1></div><p class="mute">Loading…</p>';
+  try {
+    const { users, total } = await api('GET', '/admin/users');
+    const fmt = (t) => (t ? new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) : '–');
+    let h = '<div class="vh"><h1>Learners</h1></div><p class="mute">' + users.filter((u) => u.role === 'student').length + ' student(s). ' + total + ' published questions. Students forget passwords: use Reset to give them a temporary one.</p>'
+      + '<div class="scroll"><table><thead><tr><th>Name</th><th>Email</th><th>Attempted</th><th>Accuracy</th><th>Last 7 days</th><th>Last active</th><th></th></tr></thead><tbody>'
+      + users.map((u) => '<tr><td>' + esc(u.name) + (u.role === 'admin' ? ' <span class="tag ok">Admin</span>' : '') + (u.active ? '' : ' <span class="tag draft">Off</span>') + '</td><td>' + esc(u.email) + '</td><td>' + u.attempted + (total ? ' (' + pct(u.attempted, total) + '%)' : '') + '</td><td>' + (u.attempted ? pct(u.correct, u.attempted) + '%' : '–') + '</td><td>' + u.week + '</td><td>' + fmt(u.last_active) + '</td><td>'
+        + (u.id === ME.id ? '' : '<div class="row" style="flex-wrap:nowrap"><button type="button" class="sm" data-rs="' + u.id + '">Reset password</button><button type="button" class="sm" data-ac="' + u.id + ':' + (u.active ? 0 : 1) + '">' + (u.active ? 'Turn off' : 'Turn on') + '</button><button type="button" class="sm danger" data-du="' + u.id + '">Delete</button></div>') + '</td></tr>').join('')
+      + '</tbody></table></div>';
+    $('main').innerHTML = h;
+    $('main').querySelector('tbody').onclick = async (e) => {
+      const rs = e.target.closest('[data-rs]'), ac = e.target.closest('[data-ac]'), du = e.target.closest('[data-du]');
+      try {
+        if (rs) { const u = users.find((x) => x.id === +rs.dataset.rs); confirmDo('Reset password for ' + u.email + '?', 'Their current password stops working. You\'ll see a temporary password to give them; they can change it on their Account page.', 'Reset', async () => { const r = await api('POST', '/admin/users/' + u.id + '/reset', {}); setTimeout(() => info('Temporary password', 'Give this to ' + u.email + ':', r.password), 50); }, true); }
+        if (ac) { const [id, on] = ac.dataset.ac.split(':'); await api('PATCH', '/admin/users/' + id, { active: on === '1' }); viewStudents(); }
+        if (du) { const u = users.find((x) => x.id === +du.dataset.du); confirmDo('Delete ' + u.email + '?', 'Their account and all their progress will be removed. This can\'t be undone.', 'Delete', async () => { await api('DELETE', '/admin/users/' + u.id); viewStudents(); }, true); }
+      } catch (err) { toast(err.message); }
+    };
+  } catch (e) { $('main').innerHTML = '<p class="err">' + esc(e.message) + '</p>'; }
+}
+
+function viewAccount() {
+  $('main').innerHTML = '<div class="vh"><h1>Account</h1></div><p class="mute">' + esc(ME.email) + (isAdmin() ? ' · Admin' : '') + '</p>'
+    + '<form class="form" id="acc"><label>Name<input id="cName" maxlength="100" value="' + esc(ME.name) + '"></label>'
+    + '<label>Daily goal (questions)<input id="cGoal" type="number" min="1" max="500" value="' + ME.goal + '"></label>'
+    + '<label>A set counts as mastered at accuracy of (%)<input id="cMas" type="number" min="50" max="100" value="' + ME.mastery + '"></label>'
+    + '<p class="small mute" style="margin:0">Mastered means every question in the set has been tried and your latest answers meet this accuracy.</p>'
+    + '<p class="err" id="cErr"></p><div class="row"><button class="pri" type="submit">Save</button></div></form>'
+    + '<h2 class="sec">Change password</h2><form class="form" id="pw"><label>Current password<input id="pOld" type="password" autocomplete="current-password"></label><label>New password (8+ characters)<input id="pNew" type="password" autocomplete="new-password" minlength="8"></label><p class="err" id="pErr"></p><div class="row"><button type="submit">Change password</button></div></form>'
+    + '<h2 class="sec">Other</h2><div class="row"><button type="button" id="out">Log out</button><button type="button" class="danger" id="wipe">Reset my progress</button></div>';
+  $('acc').onsubmit = async (e) => {
+    e.preventDefault(); $('cErr').textContent = '';
+    try { ME = (await api('PATCH', '/me', { name: $('cName').value, goal: +$('cGoal').value, mastery: +$('cMas').value })).me; toast('Saved'); render(); }
+    catch (err) { $('cErr').textContent = err.message; }
+  };
+  $('pw').onsubmit = async (e) => {
+    e.preventDefault(); $('pErr').textContent = '';
+    try { await api('PATCH', '/me', { current: $('pOld').value, password: $('pNew').value }); $('pOld').value = $('pNew').value = ''; toast('Password changed'); }
+    catch (err) { $('pErr').textContent = err.message; }
+  };
+  $('out').onclick = async () => { await api('POST', '/auth/logout', {}).catch(() => {}); ME = null; location.hash = ''; showAuth(); };
+  $('wipe').onclick = () => confirmDo('Reset your progress?', 'All your answers, accuracy and streak will be erased. Questions stay. This can\'t be undone.', 'Reset progress', async () => { await api('DELETE', '/me/progress'); });
+}
+
+/* ================= dialogs ================= */
+let dlgDone = null;
+function openDlg(title, html) { $('dlgH').textContent = title; $('dlgB').innerHTML = html; $('ov').classList.remove('hide'); setTimeout(() => $('dlgB').querySelector('input,textarea,select,button')?.focus(), 30); }
+function closeDlg() { $('ov').classList.add('hide'); $('dlgB').innerHTML = ''; dlgDone = null; }
+$('ov').addEventListener('mousedown', (e) => { if (e.target === $('ov')) closeDlg(); });
+
+// Generic form. fields: [{id,label,type,value,options}]; onSubmit(values) then reload + rerender.
+function form(title, fields, submit, onSubmit) {
+  const f = fields.map((x) => {
+    const v = esc(x.value ?? '');
+    if (x.type === 'textarea') return '<label>' + esc(x.label) + '<textarea id="d_' + x.id + '">' + v + '</textarea></label>';
+    if (x.type === 'select') return '<label>' + esc(x.label) + '<select id="d_' + x.id + '">' + x.options.map(([ov, ot]) => '<option value="' + esc(ov) + '"' + (ov === x.value ? ' selected' : '') + '>' + esc(ot) + '</option>').join('') + '</select></label>';
+    if (x.type === 'check') return '<label class="chk"><input type="checkbox" id="d_' + x.id + '"' + (x.value ? ' checked' : '') + '> ' + esc(x.label) + '</label>';
+    return '<label>' + esc(x.label) + '<input id="d_' + x.id + '" value="' + v + '" maxlength="200"></label>';
+  }).join('');
+  openDlg(title, '<form id="dF" class="form" style="max-width:none">' + f + '<p class="err" id="dErr"></p><div class="row end"><button type="button" id="dX">Cancel</button><button class="pri" type="submit" id="dOk">' + esc(submit) + '</button></div></form>');
+  $('dX').onclick = closeDlg;
+  $('dF').onsubmit = async (e) => {
+    e.preventDefault();
+    const v = {}; fields.forEach((x) => { const el = $('d_' + x.id); v[x.id] = x.type === 'check' ? el.checked : el.value; });
+    $('dOk').disabled = true; $('dErr').textContent = '';
+    try { const r = await onSubmit(v); closeDlg(); await load(); render(); if (typeof r === 'string') location.hash = r; }
+    catch (err) { $('dErr').textContent = err.message; $('dOk').disabled = false; }
+  };
+}
+function confirmDo(title, msg, btn, fn, keepView) {
+  openDlg(title, '<p>' + esc(msg) + '</p><p class="err" id="dErr"></p><div class="row end"><button type="button" id="dX">Cancel</button><button type="button" class="pri" id="dOk" style="background:var(--bad);border-color:var(--bad)">' + esc(btn) + '</button></div>');
+  $('dX').onclick = closeDlg;
+  $('dOk').onclick = async () => {
+    $('dOk').disabled = true;
+    try { await fn(); closeDlg(); if (!keepView) { await load(); render(); } }
+    catch (err) { $('dErr').textContent = err.message; $('dOk').disabled = false; }
+  };
+}
+function info(title, msg, code) {
+  openDlg(title, '<p>' + esc(msg) + '</p><p style="font:600 24px Space Grotesk,monospace;letter-spacing:1px;user-select:all">' + esc(code) + '</p><div class="row end"><button type="button" id="dCp">Copy</button><button type="button" class="pri" id="dX">Done</button></div>');
+  $('dX').onclick = closeDlg;
+  $('dCp').onclick = () => navigator.clipboard?.writeText(code).then(() => toast('Copied'), () => toast('Select the text and copy it'));
+}
+function newFolder(pid) {
+  form(pid ? 'New subfolder in "' + FBY[pid].name + '"' : 'New top-level folder', [{ id: 'name', label: 'Folder name, e.g. REG, Part-3 or Ch-1' }], 'Create', async (v) => {
+    const { folder } = await api('POST', '/folders', { name: v.name, parent_id: pid });
+    if (pid) OPEN.add(pid); LS.set('open', [...OPEN]);
+    return '#f-' + folder.id;
+  });
+}
+function newSet(fid) {
+  form('New practice set in "' + FBY[fid].name + '"', [
+    { id: 'title', label: 'Title, e.g. Unit-1 Tax Return Preparer' },
+    { id: 'description', label: 'Description (optional)', type: 'textarea' },
+    { id: 'shuffle_q', label: 'Shuffle questions', type: 'check', value: true },
+    { id: 'shuffle_o', label: 'Shuffle answer options', type: 'check', value: false },
+  ], 'Create', async (v) => {
+    const { set } = await api('POST', '/sets', { ...v, folder_id: fid, published: false });
+    OPEN.add(fid); LS.set('open', [...OPEN]);
+    return '#s-' + set.id;
+  });
+}
+function editQ(sid, q) {
+  const o = q ? q.o.slice() : ['', '', '', ''];
+  while (o.length < 6) o.push('');
+  openDlg(q ? 'Edit question' : 'Add question', '<form id="qF" class="form" style="max-width:none">'
+    + '<label>Question<textarea id="qQ" required>' + esc(q?.q || '') + '</textarea></label>'
+    + o.map((v, i) => '<label>Option ' + L[i] + (i < 2 ? '' : ' (optional)') + '<input id="qO' + i + '" value="' + esc(v) + '"></label>').join('')
+    + '<label>Correct answer<select id="qA">' + o.map((v, i) => '<option value="' + i + '"' + (q && q.a === i ? ' selected' : '') + '>' + L[i] + '</option>').join('') + '</select></label>'
+    + '<label>Explanation (shown after answering)<textarea id="qE">' + esc(q?.e || '') + '</textarea></label>'
+    + (q ? '<p class="small mute" style="margin:0">Changing the correct answer clears everyone\'s result on this question.</p>' : '')
+    + '<p class="err" id="dErr"></p><div class="row end"><button type="button" id="dX">Cancel</button><button class="pri" type="submit" id="dOk">Save</button></div></form>');
+  $('dX').onclick = closeDlg;
+  $('qF').onsubmit = async (e) => {
+    e.preventDefault();
+    // Drop blank options but keep the chosen answer pointing at the same text.
+    const raw = o.map((_, i) => $('qO' + i).value.trim()), ai = +$('qA').value;
+    if (!raw[ai]) { $('dErr').textContent = 'The correct answer\'s option is empty.'; return; }
+    const opts = [], map = {}; raw.forEach((t, i) => { if (t) { map[i] = opts.length; opts.push(t); } });
+    const body = { q: $('qQ').value, o: opts, a: map[ai], e: $('qE').value };
+    $('dOk').disabled = true;
+    try { await api(q ? 'PATCH' : 'POST', q ? '/questions/' + q.id : '/sets/' + sid + '/questions', body); closeDlg(); await load(); render(); toast('Saved'); }
+    catch (err) { $('dErr').textContent = err.message; $('dOk').disabled = false; }
+  };
+}
+
+/* ================= Excel upload ================= */
+const norm = (h) => String(h).toLowerCase().replace(/[^a-z0-9]/g, '');
+const COLS = { q: ['question', 'questiontext', 'q', 'stem'], a: ['answer', 'correct', 'correctanswer', 'key', 'ans', 'correctoption'], e: ['explanation', 'rationale', 'reason', 'solution', 'explain'] };
+const OPTS = [['optiona', 'a', 'opta', 'choicea', 'option1'], ['optionb', 'b', 'optb', 'choiceb', 'option2'], ['optionc', 'c', 'optc', 'choicec', 'option3'], ['optiond', 'd', 'optd', 'choiced', 'option4'], ['optione', 'e', 'opte', 'choicee', 'option5'], ['optionf', 'f', 'optf', 'choicef', 'option6']];
+function parseBook(wb) {
+  const qs = [], bad = [];
+  wb.SheetNames.forEach((sn) => {
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[sn], { defval: '', raw: false });
+    if (!rows.length) return;
+    const col = {};
+    for (const h of Object.keys(rows[0])) {
+      const n = norm(h);
+      for (const k in COLS) if (!col[k] && COLS[k].includes(n)) col[k] = h;
+      OPTS.forEach((al, i) => { if (!col['o' + i] && al.includes(n)) col['o' + i] = h; });
+    }
+    if (!col.q) return;
+    rows.forEach((r, ix) => {
+      const g = (k) => (col[k] ? String(r[col[k]]).trim() : '');
+      const q = g('q'); if (!q) return;
+      const where = sn + ' row ' + (ix + 2);
+      const o = []; for (let i = 0; i < 6; i++) { const v = g('o' + i); if (v) o.push(v); }
+      if (o.length < 2) { bad.push(where + ': fewer than 2 options'); return; }
+      const av = g('a'); let a = -1;
+      const lm = av.toUpperCase().match(/^(?:OPTION\s*)?\(?([A-F])\)?[.):]?$/);
+      if (lm) a = L.indexOf(lm[1]); else if (/^[1-6]$/.test(av)) a = +av - 1; else a = o.findIndex((x) => x.toLowerCase() === av.toLowerCase());
+      if (a < 0 || a >= o.length) { bad.push(where + ': answer "' + av + '" doesn\'t match an option'); return; }
+      qs.push({ q, o, a, e: g('e') });
+    });
+  });
+  return { qs, bad };
+}
+function uploadDlg(sid) {
+  const s = SBY[sid];
+  let P = null;
+  openDlg('Upload questions to "' + s.title + '"', '<label class="drop" id="drop"><strong>Drop an .xlsx, .xls or .csv file here</strong><br><span class="small mute">or tap to choose</span><input type="file" id="file" accept=".xlsx,.xls,.csv" class="hide"></label>'
+    + '<p class="small mute">Columns: <b>Question</b>, <b>Option A</b>, <b>Option B</b> (C–F optional), <b>Answer</b> (letter or the option text), <b>Explanation</b>. Every sheet is read. <a href="template.xlsx" download>Download the template</a>.</p>'
+    + '<div id="upMsg"></div>'
+    + (s.total ? '<div class="row" style="margin-top:10px"><label class="chk"><input type="radio" name="mode" value="append" checked> Add to the ' + s.total + ' existing questions</label><label class="chk"><input type="radio" name="mode" value="replace"> Replace them (clears progress on them)</label></div>' : '')
+    + '<p class="err" id="dErr"></p><div class="row end"><button type="button" id="dX">Cancel</button><button type="button" class="pri" id="dOk" disabled>Import</button></div>');
+  $('dX').onclick = closeDlg;
+  const read = async (f) => {
+    if (!f) return;
+    if (!window.XLSX) { $('dErr').textContent = 'The Excel reader didn\'t load. Check your connection and reload.'; return; }
+    try {
+      P = parseBook(XLSX.read(await f.arrayBuffer(), { type: 'array' }));
+      $('upMsg').innerHTML = (P.qs.length ? '<p><strong>' + P.qs.length + ' questions</strong> ready from ' + esc(f.name) + '.</p>' : '<p class="err">No questions found. Check the sheet has Question, Option A, Option B and Answer columns.</p>')
+        + (P.bad.length ? '<p class="err">' + P.bad.length + ' row(s) skipped:\n' + esc(P.bad.slice(0, 8).join('\n')) + (P.bad.length > 8 ? '\n…and ' + (P.bad.length - 8) + ' more' : '') + '</p>' : '');
+      $('dOk').disabled = !P.qs.length;
+    } catch { $('dErr').textContent = 'Couldn\'t read that file. Save it as .xlsx and try again.'; }
+  };
+  $('file').onchange = (e) => read(e.target.files[0]);
+  const dr = $('drop');
+  dr.addEventListener('dragover', (e) => { e.preventDefault(); dr.classList.add('on'); });
+  dr.addEventListener('dragleave', () => dr.classList.remove('on'));
+  dr.addEventListener('drop', (e) => { e.preventDefault(); dr.classList.remove('on'); read(e.dataTransfer.files[0]); });
+  $('dOk').onclick = async () => {
+    const mode = document.querySelector('input[name=mode]:checked')?.value || 'append';
+    $('dOk').disabled = true; $('dOk').textContent = 'Importing…';
+    try { const r = await api('POST', '/sets/' + sid + '/import', { mode, questions: P.qs }); closeDlg(); await load(); render(); toast('Imported ' + r.added + ' questions' + (s.published ? '' : '. Tick Published when the set is ready.')); }
+    catch (err) { $('dErr').textContent = err.message; $('dOk').disabled = false; $('dOk').textContent = 'Import'; }
+  };
+}
+
+/* ================= practice ================= */
+let S = null;
+function shuffled(n) { const a = [...Array(n).keys()]; for (let i = n - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+async function startPractice(kind, id, pick, size) {
+  const qs = kind === 'set' ? 'set=' + id : kind === 'folder' ? 'folder=' + id : 'all=1';
+  try {
+    const { items } = await api('GET', '/practice?' + qs + '&pick=' + pick + '&size=' + size);
+    if (!items.length) { toast(pick === 'wrong' ? 'No mistakes to retry here.' : 'No questions here yet.'); return; }
+    const title = kind === 'set' ? SBY[id].title : kind === 'folder' ? pathOf(id).map((f) => f.name).join(' / ') : 'Everything';
+    begin(title, items);
+  } catch (e) { toast(e.message); }
+}
+function begin(title, items) {
+  items.forEach((it) => { it.ord = it.shuffle_o ? shuffled(it.o.length) : [...it.o.keys()]; });
+  S = { title, items, i: 0, pick: items.map(() => null), t0: Date.now() };
+  $('prac').classList.remove('hide');
+  showQ();
+}
+function showQ() {
+  $('pCard').classList.remove('hide'); $('pDone').classList.add('hide');
+  const it = S.items[S.i], ch = S.pick[S.i];
+  const done = S.pick.filter((p) => p != null).length, right = S.items.filter((x, i) => S.pick[i] === x.a).length;
+  $('pPath').textContent = S.title;
+  $('pScore').textContent = right + ' / ' + done + ' right';
+  $('pBar').style.width = (done / S.items.length) * 100 + '%';
+  const set = SBY[it.set_id];
+  $('pIdx').textContent = 'Question ' + (S.i + 1) + ' of ' + S.items.length + (set && S.title !== set.title ? ' · ' + set.title : '');
+  $('pRec').textContent = ch == null && it.seen ? (it.last ? 'Last time: right' : 'Last time: missed') : '';
+  $('pQ').textContent = it.q;
+  // it.ord maps display position -> original option index
+  $('pOpts').innerHTML = it.ord.map((oi, pos) => {
+    let c = ''; if (ch != null) { if (oi === it.a) c = ' ok'; else if (oi === ch) c = ' bad'; }
+    return '<button type="button" class="opt' + c + '" data-i="' + oi + '"' + (ch != null ? ' disabled' : '') + '><b>' + L[pos] + '</b><span>' + esc(it.o[oi]) + '</span></button>';
+  }).join('');
+  const ex = $('pEx');
+  if (ch != null) {
+    const ok = ch === it.a; ex.className = ok ? 'ok' : 'bad';
+    ex.innerHTML = '<strong>' + (ok ? 'Correct' : 'Not quite. The answer is ' + L[it.ord.indexOf(it.a)]) + '</strong>' + esc(it.e || 'No explanation given for this question.');
+    $('pNext').classList.remove('hide'); $('pNext').textContent = S.i < S.items.length - 1 ? 'Next question' : 'See results';
+    $('pNext').focus({ preventScroll: true });
+  } else { ex.className = 'hide'; $('pNext').classList.add('hide'); }
+}
+function answer(oi) {
+  if (!S || S.pick[S.i] != null) return;
+  const it = S.items[S.i];
+  if (oi < 0 || oi >= it.o.length) return;
+  S.pick[S.i] = oi;
+  const ok = oi === it.a;
+  // update local progress right away; the server is the record
+  const s = SBY[it.set_id];
+  if (s) { if (!it.seen) { s.attempted++; if (ok) s.correct++; } else if (it.last !== ok) s.correct += ok ? 1 : -1; }
+  it.seen = true; it.last = ok;
+  DAILY[today()] = (DAILY[today()] || 0) + 1;
+  showQ();
+  api('POST', '/answer', { question_id: it.id, choice: oi, day: today() }).catch((e) => toast('Answer not saved: ' + e.message));
+}
+function next() { if (S.i < S.items.length - 1) { S.i++; showQ(); $('prac').scrollTop = 0; } else finish(); }
+function finish() {
+  const done = S.items.map((it, i) => ({ it, p: S.pick[i] })).filter((x) => x.p != null);
+  const right = done.filter((x) => x.p === x.it.a).length;
+  $('pCard').classList.add('hide'); $('pDone').classList.remove('hide'); $('pBar').style.width = '100%';
+  $('dPct').textContent = done.length ? pct(right, done.length) + '%' : '–';
+  const min = Math.max(1, Math.round((Date.now() - S.t0) / 60000));
+  $('dTxt').textContent = right + ' of ' + done.length + ' right in about ' + min + ' min. Today: ' + (DAILY[today()] || 0) + ' of ' + ME.goal + ' questions.';
+  S.miss = done.filter((x) => x.p !== x.it.a).map((x) => x.it);
+  $('dRetry').disabled = !S.miss.length;
+}
+function exitPractice() {
+  if (S && S.pick.some((p) => p != null) && $('pDone').classList.contains('hide')) { finish(); return; }
+  S = null; $('prac').classList.add('hide'); render();
+  load().then(render).catch(() => {});
+}
+$('pOpts').onclick = (e) => { const b = e.target.closest('[data-i]'); if (b) answer(+b.dataset.i); };
+$('pNext').onclick = next; $('pExit').onclick = exitPractice; $('dBack').onclick = exitPractice;
+$('dRetry').onclick = () => { const items = S.miss.map((x) => ({ ...x })); for (let i = items.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [items[i], items[j]] = [items[j], items[i]]; } begin(S.title + ' · retry', items); };
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { if (!$('ov').classList.contains('hide')) closeDlg(); else document.body.classList.remove('menu'); return; }
+  if (!S || $('prac').classList.contains('hide') || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
+  if ($('pCard').classList.contains('hide')) return;
+  const k = e.key.toUpperCase(), it = S.items[S.i];
+  let pos = -1;
+  if (k.length === 1 && L.includes(k)) pos = L.indexOf(k); else if (/^[1-6]$/.test(k)) pos = +k - 1;
+  if (pos >= 0 && S.pick[S.i] == null) { if (pos < it.ord.length) { e.preventDefault(); answer(it.ord[pos]); } }
+  else if ((e.key === 'Enter' || e.key === 'ArrowRight') && S.pick[S.i] != null && e.target.id !== 'pNext') { e.preventDefault(); next(); }
+});
+
+/* ================= boot ================= */
+(async () => {
+  try { CFG = Object.assign(CFG, await api('GET', '/config')); } catch { /* use defaults */ }
+  document.title = CFG.appName;
+  document.querySelectorAll('.appName').forEach((el) => { el.textContent = CFG.appName; });
+  try { await enter(); } catch { setTab(false); showAuth(); }
+})();
+}
