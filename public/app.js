@@ -67,6 +67,7 @@ function streak() {
 }
 
 async function load() {
+  await flushPending();
   const j = await api('GET', '/tree');
   ME = j.me; FOLDERS = j.folders; SETS = j.sets; DAILY = j.daily;
   index();
@@ -642,7 +643,26 @@ function answer(oi) {
   it.seen = true; it.last = ok;
   DAILY[today()] = (DAILY[today()] || 0) + 1;
   showQ();
-  api('POST', '/answer', { question_id: it.id, choice: oi, day: today() }).catch((e) => toast('Answer not saved: ' + e.message));
+  saveAnswer({ question_id: it.id, choice: oi, day: today() });
+}
+// Answers that couldn't reach the server are kept in this browser and sent again later.
+function saveAnswer(a) {
+  api('POST', '/answer', a).then(flushPending).catch((e) => {
+    if (/not found/i.test(e.message)) return;
+    const q = LS.get('pending', []); q.push(a); LS.set('pending', q.slice(-500));
+    toast('Offline? Your answer is kept and will be saved when the connection is back.');
+  });
+}
+let flushing = false;
+async function flushPending() {
+  if (flushing) return; flushing = true;
+  try {
+    let q = LS.get('pending', []);
+    while (q.length) {
+      try { await api('POST', '/answer', q[0]); } catch (e) { if (!/not found/i.test(e.message)) break; }
+      q = q.slice(1); LS.set('pending', q);
+    }
+  } finally { flushing = false; }
 }
 function skip() {
   if (!S || S.pick[S.i] != null) return;
