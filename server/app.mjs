@@ -53,6 +53,16 @@ CREATE TABLE IF NOT EXISTS attempts (
   PRIMARY KEY (user_id, question_id)
 );
 CREATE INDEX IF NOT EXISTS attempts_q ON attempts(question_id);
+CREATE TABLE IF NOT EXISTS flags (
+  user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  question_id INT NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, question_id)
+);
+ALTER TABLE attempts ADD COLUMN IF NOT EXISTS last_choice INT;
+ALTER TABLE attempts ADD COLUMN IF NOT EXISTS wrong_ever BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE attempts ADD COLUMN IF NOT EXISTS last_wrong_at TIMESTAMPTZ;
+UPDATE attempts SET wrong_ever=TRUE, last_wrong_at=COALESCE(last_wrong_at, updated_at) WHERE NOT wrong_ever AND right_count < tries;
 CREATE TABLE IF NOT EXISTS daily (
   user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   day DATE NOT NULL,
@@ -223,6 +233,7 @@ async function route(req, db, env) {
   }
   if (path === '/me/progress' && method === 'DELETE') {
     await db.q('DELETE FROM attempts WHERE user_id=$1', [me.id]);
+    await db.q('DELETE FROM flags WHERE user_id=$1', [me.id]);
     await db.q('DELETE FROM daily WHERE user_id=$1', [me.id]);
     return json({ ok: true });
   }
@@ -234,10 +245,13 @@ async function route(req, db, env) {
       SELECT s.id,s.folder_id,s.title,s.description,s.shuffle_q,s.shuffle_o,s.published,s.sort,
         COUNT(q.id)::int AS total,
         COUNT(a.question_id)::int AS attempted,
-        (COUNT(*) FILTER (WHERE a.last_correct))::int AS correct
+        (COUNT(*) FILTER (WHERE a.last_correct))::int AS correct,
+        (COUNT(*) FILTER (WHERE a.last_correct AND a.wrong_ever))::int AS fixed,
+        COUNT(fl.question_id)::int AS flagged
       FROM sets s
       LEFT JOIN questions q ON q.set_id=s.id
       LEFT JOIN attempts a ON a.question_id=q.id AND a.user_id=$1
+      LEFT JOIN flags fl ON fl.question_id=q.id AND fl.user_id=$1
       WHERE $2 OR s.published
       GROUP BY s.id ORDER BY s.sort,s.id`, [me.id, admin]);
     const days = await db.q("SELECT to_char(day,'YYYY-MM-DD') AS day,n FROM daily WHERE user_id=$1 AND day > CURRENT_DATE - 400", [me.id]);
@@ -351,39 +365,69 @@ async function route(req, db, env) {
     if (method === 'DELETE') { await db.q('DELETE FROM questions WHERE id=$1', [id]); return json({ ok: true }); }
   }
 
-  /* ---------- practice ---------- */
-  if (path === '/practice' && method === 'GET') {
+  /* ---------- practice + review ---------- */
+  // Questions in a scope (one set, a folder with all its subfolders, or everything) with my attempt + flag.
+  async function scoped(extraWhere = 'TRUE') {
     const setId = int(url.searchParams.get('set'));
     const folderId = int(url.searchParams.get('folder'));
+    const cols = `q.id,q.set_id,q.q,q.options AS o,q.answer AS a,q.explanation AS e,q.sort,s.shuffle_q,s.shuffle_o,
+      a.tries,a.right_count,a.last_correct,a.last_choice,a.wrong_ever,a.updated_at,a.last_wrong_at,
+      (fl.question_id IS NOT NULL) AS flagged, fl.created_at AS flagged_at`;
+    const from = `FROM questions q JOIN sets s ON s.id=q.set_id
+      LEFT JOIN attempts a ON a.question_id=q.id AND a.user_id=$1
+      LEFT JOIN flags fl ON fl.question_id=q.id AND fl.user_id=$1`;
+    const vis = `($2 OR s.published) AND (${extraWhere})`;
+    let rows;
+    if (setId !== null) rows = await db.q(`SELECT ${cols} ${from} WHERE q.set_id=$3 AND ${vis} ORDER BY q.sort,q.id`, [me.id, admin, setId]);
+    else if (folderId !== null) rows = await db.q(`WITH RECURSIVE d(id) AS (SELECT $3::int UNION SELECT f.id FROM folders f JOIN d ON f.parent_id=d.id)
+        SELECT ${cols} ${from} WHERE s.folder_id IN (SELECT id FROM d) AND ${vis} ORDER BY s.sort,s.id,q.sort,q.id`, [me.id, admin, folderId]);
+    else rows = await db.q(`SELECT ${cols} ${from} WHERE ${vis} ORDER BY s.sort,s.id,q.sort,q.id`, [me.id, admin]);
+    return { rows, setId };
+  }
+  const isWrong = (r) => r.tries != null && !r.last_correct;
+  const isFixed = (r) => r.tries != null && r.last_correct && r.wrong_ever;
+
+  if (path === '/practice' && method === 'GET') {
     const pick = url.searchParams.get('pick') || 'new';
     const size = Math.max(0, Math.min(500, int(url.searchParams.get('size')) ?? 20));
-    let rows;
-    const cols = `q.id,q.set_id,q.q,q.options AS o,q.answer AS a,q.explanation AS e,q.sort,s.shuffle_q,s.shuffle_o,
-      a.tries,a.last_correct`;
-    if (setId !== null) {
-      rows = await db.q(`SELECT ${cols} FROM questions q JOIN sets s ON s.id=q.set_id
-        LEFT JOIN attempts a ON a.question_id=q.id AND a.user_id=$2
-        WHERE q.set_id=$1 AND ($3 OR s.published) ORDER BY q.sort,q.id`, [setId, me.id, admin]);
-    } else if (folderId !== null) {
-      rows = await db.q(`WITH RECURSIVE d(id) AS (SELECT $1::int UNION SELECT f.id FROM folders f JOIN d ON f.parent_id=d.id)
-        SELECT ${cols} FROM questions q JOIN sets s ON s.id=q.set_id
-        LEFT JOIN attempts a ON a.question_id=q.id AND a.user_id=$2
-        WHERE s.folder_id IN (SELECT id FROM d) AND ($3 OR s.published) ORDER BY s.sort,s.id,q.sort,q.id`, [folderId, me.id, admin]);
-    } else if (url.searchParams.get('all') === '1') {
-      rows = await db.q(`SELECT ${cols} FROM questions q JOIN sets s ON s.id=q.set_id
-        LEFT JOIN attempts a ON a.question_id=q.id AND a.user_id=$1
-        WHERE ($2 OR s.published) ORDER BY s.sort,s.id,q.sort,q.id`, [me.id, admin]);
-    } else fail(400, 'Pick a set or folder');
-
+    const { rows, setId } = await scoped();
     const shuffle = (arr) => { for (let i = arr.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [arr[i], arr[j]] = [arr[j], arr[i]]; } return arr; };
     // A single set keeps its own order unless the admin turned on "shuffle questions"; folder sessions always mix.
     const mix = (arr) => (setId !== null && arr.length && !arr[0].shuffle_q ? arr : shuffle(arr));
-    const fresh = rows.filter((r) => r.tries == null), wrong = rows.filter((r) => r.tries != null && !r.last_correct), right = rows.filter((r) => r.tries != null && r.last_correct);
-    let items = pick === 'wrong' ? mix(wrong) : pick === 'all' ? mix(rows.slice()) : [...mix(fresh), ...mix(wrong), ...mix(right)];
+    const fresh = rows.filter((r) => r.tries == null), wrong = rows.filter(isWrong), right = rows.filter((r) => r.tries != null && r.last_correct);
+    let items =
+      pick === 'wrong' ? mix(wrong)
+      : pick === 'flagged' ? mix(rows.filter((r) => r.flagged))
+      : pick === 'fixed' ? mix(rows.filter(isFixed))
+      : pick === 'all' ? mix(rows.slice())
+      : [...mix(fresh), ...mix(wrong), ...mix(right)];
     if (size > 0) items = items.slice(0, size);
     return json({
-      items: items.map((r) => ({ id: r.id, set_id: r.set_id, q: r.q, o: r.o, a: r.a, e: r.e, shuffle_o: r.shuffle_o, seen: r.tries != null, last: r.last_correct })),
+      items: items.map((r) => ({ id: r.id, set_id: r.set_id, q: r.q, o: r.o, a: r.a, e: r.e, shuffle_o: r.shuffle_o, seen: r.tries != null, last: r.last_correct, flagged: r.flagged })),
     });
+  }
+
+  if (path === '/review' && method === 'GET') {
+    const kind = url.searchParams.get('kind') || 'wrong';
+    const { rows } = await scoped(kind === 'flagged' ? 'fl.question_id IS NOT NULL' : 'a.tries IS NOT NULL');
+    let list = kind === 'flagged' ? rows : rows.filter(kind === 'fixed' ? isFixed : isWrong);
+    const key = (r) => +new Date(kind === 'flagged' ? r.flagged_at : r.updated_at);
+    list.sort((x, y) => key(y) - key(x));
+    const total = list.length;
+    list = list.slice(0, 300);
+    return json({
+      total,
+      items: list.map((r) => ({ id: r.id, set_id: r.set_id, q: r.q, o: r.o, a: r.a, e: r.e, choice: r.last_choice, tries: r.tries || 0, right: r.right_count || 0,
+        last: r.last_correct, flagged: r.flagged, at: kind === 'flagged' ? r.flagged_at : r.updated_at })),
+    });
+  }
+
+  if (path === '/flag' && method === 'POST') {
+    const qid = int(body.question_id); if (qid === null) fail(400, 'Missing question');
+    if (!(await db.q('SELECT 1 FROM questions q JOIN sets s ON s.id=q.set_id WHERE q.id=$1 AND ($2 OR s.published)', [qid, admin])).length) fail(404, 'Question not found');
+    if (bool(body.flagged)) await db.q('INSERT INTO flags(user_id,question_id) VALUES($1,$2) ON CONFLICT DO NOTHING', [me.id, qid]);
+    else await db.q('DELETE FROM flags WHERE user_id=$1 AND question_id=$2', [me.id, qid]);
+    return json({ flagged: bool(body.flagged) });
   }
 
   if (path === '/answer' && method === 'POST') {
@@ -392,9 +436,12 @@ async function route(req, db, env) {
     const [q] = await db.q('SELECT q.answer FROM questions q JOIN sets s ON s.id=q.set_id WHERE q.id=$1 AND ($2 OR s.published)', [qid, admin]);
     if (!q) fail(404, 'Question not found');
     const correct = choice === q.answer;
-    await db.q(`INSERT INTO attempts(user_id,question_id,tries,right_count,last_correct,updated_at) VALUES($1,$2,1,$3,$4,now())
-      ON CONFLICT (user_id,question_id) DO UPDATE SET tries=attempts.tries+1, right_count=attempts.right_count+$3, last_correct=$4, updated_at=now()`,
-      [me.id, qid, correct ? 1 : 0, correct]);
+    await db.q(`INSERT INTO attempts(user_id,question_id,tries,right_count,last_correct,last_choice,wrong_ever,last_wrong_at,updated_at)
+      VALUES($1,$2,1,$3,$4,$5,NOT $4,CASE WHEN $4 THEN NULL ELSE now() END,now())
+      ON CONFLICT (user_id,question_id) DO UPDATE SET tries=attempts.tries+1, right_count=attempts.right_count+$3, last_correct=$4,
+        last_choice=$5, wrong_ever=attempts.wrong_ever OR NOT $4,
+        last_wrong_at=CASE WHEN $4 THEN attempts.last_wrong_at ELSE now() END, updated_at=now()`,
+      [me.id, qid, correct ? 1 : 0, correct, choice]);
     await db.q(`INSERT INTO daily(user_id,day,n) VALUES($1,$2::date,1) ON CONFLICT (user_id,day) DO UPDATE SET n=daily.n+1`, [me.id, clientDay(body.day)]);
     return json({ correct, answer: q.answer });
   }

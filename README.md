@@ -3,7 +3,8 @@
 A free, self-hosted MCQ practice site:
 
 - **Manager view (admin):** create folders inside folders as deep as you like (e.g. *Enrolled Agent › Part-3 › Ch-1*), add practice sets, upload questions from Excel, add/edit/delete single questions, shuffle questions/options per set, keep a set as a **draft** until you publish it, and see every learner's progress on the **Learners** page (reset passwords, turn accounts off).
-- **Learners:** sign up with email + password, practise a set, a whole folder or everything, get the answer and explanation instantly, retry mistakes, and track progress: questions attempted, accuracy, sets mastered, daily goal and streak.
+- **Learners:** sign up with email + password, practise a set, a whole folder or everything, get the answer and explanation instantly, **skip** a question (it comes back at the end of the session), **flag** questions for revision, and track progress: questions attempted, accuracy, sets mastered, daily goal and streak.
+- **Mistakes page:** filter by any folder or set; tabs for open mistakes (with your last answer, the correct one and the explanation), **fixed** mistakes and **flagged** questions; a weak-areas table ranking sets by mistakes; one click to practise exactly those questions.
 
 Hosting: **Netlify** (free plan, commercial use allowed) + **Neon Postgres** (free plan). No build step.
 

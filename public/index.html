@@ -42,6 +42,7 @@
     <span id="today" class="todayChip" title="Questions answered today"></span>
     <span class="sp"></span>
     <label id="mgrW" class="switch hide"><input type="checkbox" id="mgr"><span>Manager view</span></label>
+    <a href="#mistakes" class="ghost btn">Mistakes</a>
     <a href="#students" id="lStu" class="ghost btn hide">Learners</a>
     <a href="#account" class="ghost btn">Account</a>
   </header>
@@ -67,7 +68,7 @@
       <p id="pQ"></p>
       <div id="pOpts"></div>
       <div id="pEx" class="hide"></div>
-      <div class="pnav"><span class="small mute kbd">Keys: A–F to answer, Enter for next</span><button id="pNext" class="pri hide" type="button">Next question</button></div>
+      <div class="pnav"><div class="row"><button id="pFlag" type="button" class="flag" aria-pressed="false">☆ Flag</button><button id="pSkip" type="button">Skip for now</button></div><span class="small mute kbd">A–F answer · S skip · Enter next</span><button id="pNext" class="pri hide" type="button">Next question</button></div>
     </div>
     <div id="pDone" class="hide">
       <h2>Session done</h2>

@@ -7,7 +7,7 @@ import { handle } from '../server/app.mjs';
 const pool = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
 const db = { q: async (t, p = []) => (await pool.query(t, p)).rows };
 const env = { SESSION_SECRET: 'test-secret-test-secret-123', ADMIN_EMAILS: 'admin@x.com', SIGNUP_CODE: 'CODE1' };
-await pool.query('DROP TABLE IF EXISTS daily, attempts, questions, sets, folders, users CASCADE');
+await pool.query('DROP TABLE IF EXISTS flags, daily, attempts, questions, sets, folders, users CASCADE');
 
 function client() {
   let ck = '';
@@ -51,6 +51,21 @@ r = await S('GET', '/tree'); assert.equal(r.j.sets[0].attempted, 2); assert.equa
 assert.equal(Object.values(r.j.daily)[0], 2);
 r = await S('GET', `/practice?folder=${p3.id}&pick=wrong`); assert.deepEqual(r.j.items.map((i) => i.q), ['Q2']);
 r = await S('GET', `/practice?folder=${p3.id}&pick=new&size=1`); assert.deepEqual(r.j.items.map((i) => i.q), ['Q3']);
+
+// flags, review, fixed mistakes
+r = await S('POST', '/flag', { question_id: q1.id, flagged: true }); assert.equal(r.j.flagged, true);
+r = await S('GET', '/tree'); assert.equal(r.j.sets[0].flagged, 1);
+r = await S('GET', `/practice?set=${set.id}&pick=flagged`); assert.deepEqual(r.j.items.map((i) => i.q), ['Q1']); assert.equal(r.j.items[0].flagged, true);
+r = await S('GET', `/review?folder=${p3.id}&kind=wrong`); assert.equal(r.j.total, 1); assert.equal(r.j.items[0].q, 'Q2'); assert.equal(r.j.items[0].choice, 0);
+r = await S('GET', `/review?kind=flagged`); assert.equal(r.j.items[0].q, 'Q1');
+r = await S('POST', '/answer', { question_id: q2.id, choice: 1 }); assert.equal(r.j.correct, true);
+r = await S('GET', `/review?set=${set.id}&kind=fixed`); assert.deepEqual(r.j.items.map((i) => i.q), ['Q2']);
+r = await S('GET', `/review?set=${set.id}&kind=wrong`); assert.equal(r.j.total, 0);
+r = await S('GET', '/tree'); assert.equal(r.j.sets[0].fixed, 1); assert.equal(r.j.sets[0].correct, 2);
+r = await S('GET', `/practice?set=${set.id}&pick=fixed`); assert.deepEqual(r.j.items.map((i) => i.q), ['Q2']);
+await S('POST', '/answer', { question_id: q2.id, choice: 0 }); // wrong again, for the edit test below
+r = await S('POST', '/flag', { question_id: q1.id, flagged: false }); assert.equal(r.j.flagged, false);
+r = await S('GET', '/tree'); assert.equal(r.j.sets[0].flagged, 0);
 
 // edit question: answer change resets attempts on it
 r = await A('PATCH', '/questions/' + q2.id, { q: 'Q2 edited', o: ['a', 'b'], a: 0 }); assert.equal(r.s, 200);

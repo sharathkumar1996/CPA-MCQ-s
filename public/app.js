@@ -47,16 +47,16 @@ const mgrOn = () => isAdmin() && MGR;
 
 function sst(s) {
   const n = s.total, att = s.attempted, ok = s.correct;
-  return { n, att, ok, wrong: att - ok, sets: 1, mast: n > 0 && att === n && (ok / n) * 100 >= ME.mastery ? 1 : 0 };
+  return { n, att, ok, wrong: att - ok, sets: 1, mast: n > 0 && att === n && (ok / n) * 100 >= ME.mastery ? 1 : 0, fl: s.flagged || 0, fx: s.fixed || 0 };
 }
 function agg(fid) {
-  const r = { n: 0, att: 0, ok: 0, wrong: 0, sets: 0, mast: 0 };
+  const r = { n: 0, att: 0, ok: 0, wrong: 0, sets: 0, mast: 0, fl: 0, fx: 0 };
   const add = (x) => { for (const k in r) r[k] += x[k]; };
   (SETS_IN[fid] || []).forEach((s) => add(sst(s)));
   (KIDS[fid] || []).forEach((f) => add(agg(f.id)));
   return r;
 }
-function allAgg() { const r = { n: 0, att: 0, ok: 0, wrong: 0, sets: 0, mast: 0 }; (KIDS[0] || []).forEach((f) => { const a = agg(f.id); for (const k in r) r[k] += a[k]; }); return r; }
+function allAgg() { const r = { n: 0, att: 0, ok: 0, wrong: 0, sets: 0, mast: 0, fl: 0, fx: 0 }; (KIDS[0] || []).forEach((f) => { const a = agg(f.id); for (const k in r) r[k] += a[k]; }); return r; }
 const visibleFolder = (f) => mgrOn() || agg(f.id).sets > 0;
 function pathOf(fid) { const p = []; let f = FBY[fid]; while (f) { p.unshift(f); f = FBY[f.parent_id]; } return p; }
 function streak() {
@@ -163,6 +163,7 @@ function route() {
   else if ((m = h.match(/^s-(\d+)$/)) && SBY[m[1]]) { pathOf(SBY[m[1]].folder_id).forEach((f) => OPEN.add(f.id)); viewSet(+m[1]); }
   else if (h === 'students' && isAdmin()) viewStudents();
   else if (h === 'account') viewAccount();
+  else if ((m = h.match(/^mistakes(?:-([fs])-(\d+))?$/))) viewMistakes(m[1] && ((m[1] === 'f' ? FBY : SBY)[m[2]]) ? m[1] + '-' + m[2] : '');
   else viewHome();
   $('main').scrollTop = 0;
 }
@@ -179,8 +180,8 @@ function statsHtml(a, scope) {
 function goBar(kind, id, a) {
   const size = LS.get('size', '20'), pick = LS.get('pick', 'new');
   return '<div class="go"><label>Questions<select id="gSize">' + [['10', '10'], ['20', '20'], ['50', '50'], ['0', 'All']].map(([v, t]) => '<option value="' + v + '"' + (v === size ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>'
-    + '<label>Pick<select id="gPick">' + [['new', 'New first'], ['wrong', 'Mistakes only'], ['all', 'All']].map(([v, t]) => '<option value="' + v + '"' + (v === pick ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>'
-    + '<span class="sp"></span><button type="button" id="gWrong"' + (a.wrong ? '' : ' disabled') + '>Mistakes (' + a.wrong + ')</button>'
+    + '<label>Pick<select id="gPick">' + [['new', 'New first'], ['wrong', 'Mistakes only'], ['flagged', 'Flagged only'], ['all', 'All']].map(([v, t]) => '<option value="' + v + '"' + (v === pick ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>'
+    + '<span class="sp"></span><a class="btn" href="#mistakes' + (kind === 'all' ? '' : '-' + kind[0] + '-' + id) + '">Review mistakes</a><button type="button" id="gWrong"' + (a.wrong ? '' : ' disabled') + '>Practise mistakes (' + a.wrong + ')</button>'
     + '<button type="button" class="pri" id="gGo" data-kind="' + kind + '" data-id="' + id + '"' + (a.n ? '' : ' disabled') + '>Practise' + (kind === 'folder' ? ' this folder' : kind === 'all' ? ' everything' : '') + '</button></div>';
 }
 function bindGo() {
@@ -359,7 +360,85 @@ function viewAccount() {
     catch (err) { $('pErr').textContent = err.message; }
   };
   $('out').onclick = async () => { await api('POST', '/auth/logout', {}).catch(() => {}); ME = null; location.hash = ''; showAuth(); };
-  $('wipe').onclick = () => confirmDo('Reset your progress?', 'All your answers, accuracy and streak will be erased. Questions stay. This can\'t be undone.', 'Reset progress', async () => { await api('DELETE', '/me/progress'); });
+  $('wipe').onclick = () => confirmDo('Reset your progress?', 'All your answers, accuracy, flags and streak will be erased. Questions stay. This can\'t be undone.', 'Reset progress', async () => { await api('DELETE', '/me/progress'); });
+}
+
+/* ================= mistakes / review ================= */
+let MTAB = LS.get('mtab', 'wrong');
+function scopeSets(scope) {
+  if (scope.startsWith('s-')) return [SBY[scope.slice(2)]].filter(Boolean);
+  const out = [];
+  const walk = (fid) => { (SETS_IN[fid] || []).forEach((x) => { if (mgrOn() || x.published) out.push(x); }); (KIDS[fid] || []).forEach((f) => walk(f.id)); };
+  if (scope.startsWith('f-')) walk(+scope.slice(2)); else (KIDS[0] || []).forEach((f) => walk(f.id));
+  return out;
+}
+function scopeOptions(cur) {
+  const out = ['<option value="">Everything</option>'];
+  const walk = (pid, depth) => (KIDS[pid] || []).filter(visibleFolder).forEach((f) => {
+    const pad = '\u00a0\u00a0\u00a0'.repeat(depth);
+    out.push('<option value="f-' + f.id + '"' + (cur === 'f-' + f.id ? ' selected' : '') + '>' + pad + esc(f.name) + '</option>');
+    walk(f.id, depth + 1);
+    (SETS_IN[f.id] || []).filter((x) => mgrOn() || x.published).forEach((x) => out.push('<option value="s-' + x.id + '"' + (cur === 's-' + x.id ? ' selected' : '') + '>' + pad + '\u00a0\u00a0\u00a0· ' + esc(x.title) + '</option>'));
+  });
+  walk(0, 0);
+  return out.join('');
+}
+async function viewMistakes(scope) {
+  const sets = scopeSets(scope);
+  const a = { n: 0, att: 0, ok: 0, wrong: 0, fl: 0, fx: 0 };
+  sets.forEach((x) => { const t = sst(x); for (const k in a) a[k] += t[k]; });
+  const tabs = [['wrong', 'Mistakes', a.wrong], ['fixed', 'Fixed', a.fx], ['flagged', 'Flagged', a.fl]];
+  if (!tabs.some((t) => t[0] === MTAB)) MTAB = 'wrong';
+  const cnt = tabs.find((t) => t[0] === MTAB)[2];
+  const where = scope ? (scope[0] === 'f' ? pathOf(+scope.slice(2)).map((f) => f.name).join(' / ') : SBY[scope.slice(2)].title) : 'everything';
+  let h = '<div class="vh"><h1>Mistakes</h1></div>'
+    + '<div class="go"><label style="flex:1;min-width:220px">Show<select id="mScope">' + scopeOptions(scope) + '</select></label>'
+    + '<button type="button" class="pri" id="mGo"' + (cnt ? '' : ' disabled') + '>Practise these (' + cnt + ')</button></div>'
+    + '<div class="stats"><div class="st"><div class="lab">Mistakes to fix</div><div class="num" style="color:var(--bad)">' + a.wrong + '</div><div class="sub">wrong on your latest try</div></div>'
+    + '<div class="st"><div class="lab">Fixed</div><div class="num" style="color:var(--ok)">' + a.fx + '</div><div class="sub">wrong before, right now</div></div>'
+    + '<div class="st"><div class="lab">Flagged</div><div class="num">' + a.fl + '</div><div class="sub">bookmarked for revision</div></div>'
+    + '<div class="st"><div class="lab">Accuracy</div><div class="num">' + (a.att ? pct(a.ok, a.att) + '%' : '–') + '</div><div class="bar g"><i style="width:' + pct(a.ok, a.att) + '%"></i></div><div class="sub">' + a.att + ' of ' + a.n + ' attempted</div></div></div>';
+  // weak areas: sets with the most open mistakes
+  const weak = sets.map((x) => ({ x, t: sst(x) })).filter((r) => r.t.wrong > 0).sort((p, q) => q.t.wrong - p.t.wrong || p.t.ok / p.t.att - q.t.ok / q.t.att);
+  if (sets.length > 1) {
+    h += '<h2 class="sec">Weak areas</h2>' + (weak.length
+      ? '<div class="scroll"><table class="weak"><thead><tr><th>Practice set</th><th>Mistakes</th><th>Accuracy</th><th>Attempted</th><th></th></tr></thead><tbody>'
+        + weak.slice(0, LS.get('weakAll', false) ? 999 : 8).map(({ x, t }) => '<tr><td><a href="#mistakes-s-' + x.id + '">' + esc(x.title) + '</a><div class="small mute">' + esc(pathOf(x.folder_id).map((f) => f.name).join(' / ')) + '</div></td><td><b style="color:var(--bad)">' + t.wrong + '</b></td><td>'
+          + pct(t.ok, t.att) + '%<div class="bar g" style="width:80px"><i style="width:' + pct(t.ok, t.att) + '%"></i></div></td><td>' + t.att + '/' + t.n + '</td><td><button type="button" class="sm" data-pw="' + x.id + '">Practise</button></td></tr>').join('')
+        + '</tbody></table></div>' + (weak.length > 8 ? '<button type="button" class="sm" id="wAll" style="margin-top:8px">' + (LS.get('weakAll', false) ? 'Show top 8' : 'Show all ' + weak.length) + '</button>' : '')
+      : '<p class="mute">No open mistakes here. Nice work.</p>');
+  }
+  h += '<div class="tabs2" role="tablist">' + tabs.map(([k, t, n]) => '<button type="button" role="tab" data-tab="' + k + '" aria-selected="' + (k === MTAB) + '">' + t + ' (' + n + ')</button>').join('') + '</div>'
+    + '<div id="rList" class="qlist"><p class="mute">Loading…</p></div>';
+  $('main').innerHTML = h;
+  const sc = scope ? scope.replace('-', '=').replace('f=', 'folder=').replace('s=', 'set=') : '';
+  $('mScope').onchange = (e) => { location.hash = '#mistakes' + (e.target.value ? '-' + e.target.value : ''); };
+  $('main').querySelectorAll('[data-tab]').forEach((b) => b.onclick = () => { MTAB = b.dataset.tab; LS.set('mtab', MTAB); viewMistakes(scope); });
+  $('mGo').onclick = () => startPractice(scope ? (scope[0] === 'f' ? 'folder' : 'set') : 'all', scope ? +scope.slice(2) : 0, MTAB, +LS.get('size', '20'));
+  $('main').querySelectorAll('[data-pw]').forEach((b) => b.onclick = () => startPractice('set', +b.dataset.pw, 'wrong', +LS.get('size', '20')));
+  $('wAll') && ($('wAll').onclick = () => { LS.set('weakAll', !LS.get('weakAll', false)); viewMistakes(scope); });
+  try {
+    const { items, total } = await api('GET', '/review?kind=' + MTAB + (sc ? '&' + sc : ''));
+    if (location.hash.slice(1) !== 'mistakes' + (scope ? '-' + scope : '') || !$('rList')) return;
+    const fmt = (t) => (t ? new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) : '');
+    const empty = { wrong: 'No open mistakes here.', fixed: 'Nothing fixed yet. Mistakes you later answer correctly show up here.', flagged: 'No flagged questions. Tap ☆ Flag while practising to bookmark one.' }[MTAB];
+    $('rList').innerHTML = items.length ? (total > items.length ? '<p class="small mute">Showing the latest ' + items.length + ' of ' + total + '.</p>' : '') + items.map((it) => {
+      const x = SBY[it.set_id];
+      const opts = it.o.map((o, k) => {
+        const yours = it.choice === k;
+        const c = k === it.a ? ' class="ans"' : yours && !it.last ? ' class="bad"' : '';
+        const tag = k === it.a ? ' <span class="small">✓ correct' + (yours ? ', your last answer' : '') + '</span>' : yours ? ' <span class="small">✗ your last answer</span>' : '';
+        return '<li' + c + '>' + esc(o) + tag + '</li>';
+      }).join('');
+      return '<div class="qi" data-q="' + it.id + '"><div class="small mute" style="margin-bottom:6px">' + (x ? '<a href="#s-' + x.id + '">' + esc(x.title) + '</a> · ' : '')
+        + (it.tries ? 'tried ' + it.tries + '×, right ' + it.right + '×' : 'not tried yet') + (it.at ? ' · ' + fmt(it.at) : '') + '</div>'
+        + '<p>' + esc(it.q) + '</p><ol>' + opts + '</ol>'
+        + (it.tries && it.choice == null && !it.last ? '<div class="small mute" style="margin-bottom:6px">Your answer wasn\'t recorded (answered before this update).</div>' : '')
+        + (it.e ? '<div class="ex">' + esc(it.e) + '</div>' : '')
+        + '<div class="row"><button type="button" class="sm flag' + (it.flagged ? ' on' : '') + '" data-fl="' + it.id + '" aria-pressed="' + !!it.flagged + '">' + (it.flagged ? '★ Flagged' : '☆ Flag') + '</button></div></div>';
+    }).join('') : '<div class="empty"><p class="mute">' + empty + '</p></div>';
+    $('rList').onclick = (e) => { const b = e.target.closest('[data-fl]'); if (b) { const it = items.find((q) => q.id === +b.dataset.fl); toggleFlag(it, b); } };
+  } catch (e) { if ($('rList')) $('rList').innerHTML = '<p class="err">' + esc(e.message) + '</p>'; }
 }
 
 /* ================= dialogs ================= */
@@ -514,7 +593,7 @@ async function startPractice(kind, id, pick, size) {
   const qs = kind === 'set' ? 'set=' + id : kind === 'folder' ? 'folder=' + id : 'all=1';
   try {
     const { items } = await api('GET', '/practice?' + qs + '&pick=' + pick + '&size=' + size);
-    if (!items.length) { toast(pick === 'wrong' ? 'No mistakes to retry here.' : 'No questions here yet.'); return; }
+    if (!items.length) { toast({ wrong: 'No mistakes to retry here.', flagged: 'No flagged questions here.', fixed: 'No fixed mistakes here.' }[pick] || 'No questions here yet.'); return; }
     const title = kind === 'set' ? SBY[id].title : kind === 'folder' ? pathOf(id).map((f) => f.name).join(' / ') : 'Everything';
     begin(title, items);
   } catch (e) { toast(e.message); }
@@ -533,7 +612,9 @@ function showQ() {
   $('pScore').textContent = right + ' / ' + done + ' right';
   $('pBar').style.width = (done / S.items.length) * 100 + '%';
   const set = SBY[it.set_id];
-  $('pIdx').textContent = 'Question ' + (S.i + 1) + ' of ' + S.items.length + (set && S.title !== set.title ? ' · ' + set.title : '');
+  $('pIdx').textContent = 'Question ' + (S.i + 1) + ' of ' + S.items.length + (set && S.title !== set.title ? ' · ' + set.title : '') + (it.skips && ch == null ? ' · skipped earlier' : '');
+  const fb = $('pFlag'); fb.textContent = it.flagged ? '★ Flagged' : '☆ Flag'; fb.setAttribute('aria-pressed', !!it.flagged); fb.classList.toggle('on', !!it.flagged);
+  $('pSkip').classList.toggle('hide', ch != null || S.i >= S.items.length - 1 && !S.items.slice(0, S.i).some((x, i) => S.pick[i] == null));
   $('pRec').textContent = ch == null && it.seen ? (it.last ? 'Last time: right' : 'Last time: missed') : '';
   $('pQ').textContent = it.q;
   // it.ord maps display position -> original option index
@@ -563,6 +644,21 @@ function answer(oi) {
   showQ();
   api('POST', '/answer', { question_id: it.id, choice: oi, day: today() }).catch((e) => toast('Answer not saved: ' + e.message));
 }
+function skip() {
+  if (!S || S.pick[S.i] != null) return;
+  // move this question to the end of the session; it comes back after the rest
+  const [it] = S.items.splice(S.i, 1), [p] = S.pick.splice(S.i, 1);
+  it.skips = (it.skips || 0) + 1; S.items.push(it); S.pick.push(p);
+  showQ(); $('prac').scrollTop = 0;
+}
+async function toggleFlag(it, btn) {
+  const on = !it.flagged;
+  it.flagged = on;
+  const s = SBY[it.set_id]; if (s) s.flagged = Math.max(0, (s.flagged || 0) + (on ? 1 : -1));
+  if (btn) { btn.textContent = on ? '★ Flagged' : '☆ Flag'; btn.setAttribute('aria-pressed', on); btn.classList.toggle('on', on); }
+  try { await api('POST', '/flag', { question_id: it.id, flagged: on }); toast(on ? 'Flagged for revision' : 'Flag removed'); }
+  catch (e) { it.flagged = !on; if (s) s.flagged += on ? -1 : 1; if (btn) { btn.textContent = !on ? '★ Flagged' : '☆ Flag'; btn.classList.toggle('on', !on); } toast(e.message); }
+}
 function next() { if (S.i < S.items.length - 1) { S.i++; showQ(); $('prac').scrollTop = 0; } else finish(); }
 function finish() {
   const done = S.items.map((it, i) => ({ it, p: S.pick[i] })).filter((x) => x.p != null);
@@ -570,7 +666,8 @@ function finish() {
   $('pCard').classList.add('hide'); $('pDone').classList.remove('hide'); $('pBar').style.width = '100%';
   $('dPct').textContent = done.length ? pct(right, done.length) + '%' : '–';
   const min = Math.max(1, Math.round((Date.now() - S.t0) / 60000));
-  $('dTxt').textContent = right + ' of ' + done.length + ' right in about ' + min + ' min. Today: ' + (DAILY[today()] || 0) + ' of ' + ME.goal + ' questions.';
+  const left = S.pick.filter((p) => p == null).length, flagged = S.items.filter((x) => x.flagged).length;
+  $('dTxt').textContent = right + ' of ' + done.length + ' right in about ' + min + ' min.' + (left ? ' ' + left + ' not answered.' : '') + (flagged ? ' ' + flagged + ' flagged.' : '') + ' Today: ' + (DAILY[today()] || 0) + ' of ' + ME.goal + ' questions.';
   S.miss = done.filter((x) => x.p !== x.it.a).map((x) => x.it);
   $('dRetry').disabled = !S.miss.length;
 }
@@ -580,7 +677,7 @@ function exitPractice() {
   load().then(render).catch(() => {});
 }
 $('pOpts').onclick = (e) => { const b = e.target.closest('[data-i]'); if (b) answer(+b.dataset.i); };
-$('pNext').onclick = next; $('pExit').onclick = exitPractice; $('dBack').onclick = exitPractice;
+$('pNext').onclick = next; $('pSkip').onclick = skip; $('pFlag').onclick = () => S && toggleFlag(S.items[S.i], $('pFlag')); $('pExit').onclick = exitPractice; $('dBack').onclick = exitPractice;
 $('dRetry').onclick = () => { const items = S.miss.map((x) => ({ ...x })); for (let i = items.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [items[i], items[j]] = [items[j], items[i]]; } begin(S.title + ' · retry', items); };
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') { if (!$('ov').classList.contains('hide')) closeDlg(); else document.body.classList.remove('menu'); return; }
@@ -592,6 +689,7 @@ document.addEventListener('keydown', (e) => {
   if (k.length === 1 && L.includes(k)) pos = L.indexOf(k); else if (/^[1-6]$/.test(k)) pos = +k - 1;
   if (pos >= 0 && S.pick[S.i] == null) { if (pos < it.ord.length) { e.preventDefault(); answer(it.ord[pos]); } }
   else if ((e.key === 'Enter' || e.key === 'ArrowRight') && S.pick[S.i] != null && e.target.id !== 'pNext') { e.preventDefault(); next(); }
+  else if (k === 'S' && S.pick[S.i] == null && !$('pSkip').classList.contains('hide')) { e.preventDefault(); skip(); }
 });
 
 /* ================= boot ================= */
