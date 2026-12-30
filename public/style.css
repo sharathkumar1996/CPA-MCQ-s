@@ -314,3 +314,30 @@ summary::-webkit-details-marker{display:none}
 .tabs2{flex-wrap:nowrap;overflow-x:auto}.tabs2 button{flex:none;padding:0 14px}
 .tabs button{padding:0 8px}
 @media(max-width:640px){.go .sp{display:none}.go>a{width:100%;min-height:32px;align-self:auto}.tabs2 button{padding:0 9px}}
+
+/* this week + the road to the exam */
+.ptop p{margin:4px 0 0}
+.wk{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(7,1fr);gap:6px}
+.wd{display:grid;justify-items:center;gap:6px;padding:10px 2px;border-radius:12px;font-size:13px;color:var(--mute);position:relative}
+.wd.now{background:var(--zone)}.wd.now .wl{color:var(--ink);font-weight:600}
+.wr{width:min(64px,100%);aspect-ratio:1;border-radius:50%;display:grid;place-items:center;background:radial-gradient(closest-side,var(--bg) 78%,transparent 80%),conic-gradient(var(--h3) calc(var(--p)*1%),var(--h0) 0)}
+.wd.now .wr{background:radial-gradient(closest-side,var(--zone) 78%,transparent 80%),conic-gradient(var(--h3) calc(var(--p)*1%),var(--line) 0)}
+.wr b{font:600 clamp(14px,1.7vw,20px) "Space Grotesk",sans-serif;color:var(--ink)}
+.wd.met .wr{background:var(--ok)}.wd.met .wr b{color:light-dark(#fff,#06210f)}
+.wd.next .wr{background:none;border:2px dashed var(--line)}.wd.next .wr b{color:var(--mute);font-weight:500}
+.ws{min-height:18px;font-size:12px;font-weight:600;white-space:nowrap}.wd.met .ws{color:var(--ok)}
+.nextB{display:flex;align-items:center;gap:14px;margin-top:14px;padding-top:14px;border-top:1px solid var(--line);text-decoration:none;color:inherit}
+.nextB strong{font-weight:600}.nextB .nbt{flex:1;display:grid;gap:8px;font-size:15px}.nextB>.small{white-space:nowrap}
+.nextB .medal{border-color:var(--co2);color:var(--co2)}
+.hgrid{grid-template-columns:30px minmax(calc(var(--c)*21px),calc(var(--c)*40px))}
+.hmon,.hcells{grid-template-columns:repeat(var(--c),1fr)}
+.hcells{gap:4px}
+.hcells i{border-radius:22%;font-style:normal;display:grid;place-items:center;font-size:14px;line-height:1}
+.hcells .off{background:none;visibility:hidden}
+.heat i.fut{background:none;border:1.5px dashed var(--line)}
+.heat i.xd{background:var(--co);color:#fff}
+@media(max-width:640px){.panel{padding:14px 12px}.wk{gap:2px}.ws{font-size:11px}.nextB .medal{width:44px;height:44px}}
+.hgrid{grid-template-columns:30px minmax(calc(var(--c)*21px),1fr)}
+.hday span:nth-child(1){grid-row:1}.hday span:nth-child(2){grid-row:3}.hday span:nth-child(3){grid-row:5}
+.hcells i{aspect-ratio:auto;height:26px;border-radius:7px}
+@media(max-width:640px){.hcells i{height:22px;border-radius:5px}}

@@ -310,7 +310,7 @@ function viewHome() {
   h += heroHtml(a)
     + '<details class="own"' + (LS.get('own', false) ? ' open' : '') + '><summary>Build your own session</summary>' + goBar('all', 0, a) + '</details>'
     + '<div class="secHead"><h2 class="sec">' + (solo ? esc(FBY[solo].name) : 'Your courses') + '</h2>' + (solo ? '<a href="#f-' + solo + '">Open course</a>' : '') + '</div>' + childCards(solo, !!solo)
-    + '<h2 class="sec">Your practice</h2>' + heatHtml(true) + statsHtml(a);
+    + '<h2 class="sec">Your practice</h2>' + weekHtml() + heatHtml(true) + statsHtml(a);
   $('main').innerHTML = h;
   bindGo(); bindMoves(solo); bindHeat();
   $('main').querySelector('.own').addEventListener('toggle', (e) => LS.set('own', e.target.open));
@@ -421,40 +421,72 @@ async function viewStudents() {
 /* ---------- progress page ---------- */
 const dayLabel = (k, o = { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }) => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d, 12).toLocaleDateString(undefined, o); };
 const plural = (n, w) => n.toLocaleString() + ' ' + w + (n === 1 ? '' : 's');
-function heatHtml(link) {
-  const si = streakInfo(), t = today(), end = new Date(); end.setHours(12, 0, 0, 0);
-  const d = new Date(end); d.setDate(d.getDate() - d.getDay() - 52 * 7); // 53 columns, weeks start on Sunday
-  let cells = '', months = '', total = 0, active = 0, lastM = -1, lastCol = -9;
-  for (let i = 0; ds(d) <= t; i++, d.setDate(d.getDate() + 1)) {
-    const k = ds(d), n = DAYS[k]?.n || 0, g = goalOf(k), col = Math.floor(i / 7);
-    if (i % 7 === 0 && d.getMonth() !== lastM) {
-      if (lastM !== -1 && col - lastCol >= 3 && col < 52 || lastM === -1 && d.getDate() <= 14) { months += '<span style="grid-column:' + (col + 1) + '">' + d.toLocaleDateString(undefined, { month: 'short' }) + '</span>'; lastCol = col; }
-      lastM = d.getMonth();
-    }
-    const lv = !n ? 0 : n < g / 2 ? 1 : n < g ? 2 : n < g * 2 ? 3 : 4;
-    total += n; if (n) active++;
-    cells += '<i data-d="' + k + '" class="h' + lv + (si.frozen.has(k) ? ' fz' : '') + (k === t ? ' now' : '') + '"></i>';
+const noonOf = (k) => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d, 12); };
+const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+const monday = (d) => addDays(d, -((d.getDay() + 6) % 7));
+const weeksBetween = (a, b) => Math.round((b - a) / 6048e5);
+
+// This week, one tile a day: the ring fills towards that day's goal.
+function weekHtml() {
+  const t = today(), m0 = monday(noonOf(t)), si = streakInfo();
+  let tiles = '', met = 0, n = 0, prev = 0;
+  for (let i = 0; i < 7; i++) {
+    const d = addDays(m0, i), k = ds(d), x = DAYS[k]?.n || 0, g = goalOf(k), done = x >= g, fz = si.frozen.has(k);
+    n += x; if (done) met++; prev += DAYS[ds(addDays(d, -7))]?.n || 0;
+    tiles += '<li class="wd' + (done ? ' met' : '') + (k === t ? ' now' : '') + (k > t ? ' next' : '') + '"><span class="wl" aria-hidden="true">' + d.toLocaleDateString(undefined, { weekday: 'short' }) + '</span>'
+      + '<span class="wr" style="--p:' + Math.min(100, pct(x, g)) + '" aria-hidden="true"><b>' + (k > t ? d.getDate() : x) + '</b></span><span class="ws" aria-hidden="true">' + (done ? '✓ Goal' : fz ? 'Freeze' : k === t ? 'Today' : '') + '</span>'
+      + '<span class="sr">' + dayLabel(k, { weekday: 'long' }) + ': ' + (k > t ? 'still to come' : plural(x, 'question') + (done ? ', goal met' : fz ? ', freeze used' : '')) + '</span></li>';
   }
-  const sum = plural(total, 'question') + ' answered on ' + plural(active, 'day') + ' in the last year';
-  return '<section class="panel heat"><div class="ptop"><h2>' + sum + '</h2>' + (link ? '<a href="#progress">All progress</a>' : '') + '</div>'
-    + '<div class="hscroll"><div class="hgrid"><div class="hmon" aria-hidden="true">' + months + '</div><div class="hday" aria-hidden="true"><span>Mon</span><span>Wed</span><span>Fri</span></div>'
-    + '<div class="hcells" role="img" aria-label="' + esc(sum) + '. Current streak ' + plural(si.cur, 'day') + '.">' + cells + '</div></div></div>'
-    + '<div class="hfoot"><span class="hinfo" aria-live="polite">Point at or tap a day for details</span><span class="hleg"><i class="h0"></i>None<i class="h1"></i><i class="h2"></i>Under goal<i class="h3"></i>Goal met<i class="h4"></i>Double' + (si.frozen.size ? '<i class="h0 fz"></i>Freeze used' : '') + '</span></div></section>';
+  const nb = badgeList().filter((b) => !b.at && b.key !== 'day100' && b.want > 1 && b.have < b.want).sort((p, q) => q.have / q.want - p.have / p.want)[0];
+  return '<section class="panel week"><div class="ptop"><h2>This week</h2><span class="small mute">' + plural(n, 'question') + (prev ? ', ' + prev + ' last week' : '') + ' · ' + plural(met, 'goal day') + '</span></div><ol class="wk">' + tiles + '</ol>'
+    + (nb ? '<a class="nextB" href="#progress"><span class="medal" aria-hidden="true">' + nb.mark + '</span><span class="nbt"><span><strong>Next badge: ' + nb.name + '</strong> <span class="mute">' + nb.how + '</span></span><span class="bar"><i style="width:' + pct(nb.have, nb.want) + '%"></i></span></span><span class="small mute">' + (nb.want - nb.have).toLocaleString() + ' to go</span></a>' : '') + '</section>';
+}
+
+// The road: from the week practice began to exam day. Without an exam date it covers 12 weeks.
+const ROAD_MAX = 26;
+function heatHtml(link) {
+  const t = today(), now = noonOf(t), cur = monday(now), si = streakInfo(), first = Object.keys(DAYS).sort()[0] || t;
+  const exam = ME.exam_date && ME.exam_date >= t ? ME.exam_date : '';
+  let from = monday(noonOf(first)), cols;
+  if (exam) {
+    cols = weeksBetween(from, monday(noonOf(exam))) + 1;
+    if (cols > ROAD_MAX) { // long road: drop the oldest weeks first, then the far end
+      const back = Math.min(weeksBetween(from, cur), 12); from = addDays(cur, -7 * back);
+      cols = Math.min(ROAD_MAX, weeksBetween(from, monday(noonOf(exam))) + 1);
+    }
+  } else { cols = 12; if (weeksBetween(from, cur) > 8) from = addDays(cur, -56); }
+  let cells = '', months = [], lastM = -1, practised = 0, met = 0, ahead = 0;
+  for (let i = 0; i < cols * 7; i++) {
+    const d = addDays(from, i), k = ds(d), c = Math.floor(i / 7);
+    if (i % 7 === 0 && d.getMonth() !== lastM) { lastM = d.getMonth(); if (c === 1) months.pop(); months.push('<span style="grid-column:' + (c + 1) + '">' + d.toLocaleDateString(undefined, { month: 'short' }) + '</span>'); }
+    if (k < first || exam && k > exam) { cells += '<i class="off"></i>'; continue; }
+    const n = DAYS[k]?.n || 0, g = goalOf(k);
+    if (n) practised++; if (n && n >= g) met++; if (k > t) ahead++;
+    cells += '<i data-d="' + k + '" class="' + (k === exam ? 'xd' : k > t ? 'fut' : 'h' + (!n ? 0 : n < g / 2 ? 1 : n < g ? 2 : n < g * 2 ? 3 : 4)) + (si.frozen.has(k) ? ' fz' : '') + (k === t ? ' now' : '') + '">' + (k === exam ? '★' : '') + '</i>';
+  }
+  const toExam = exam ? Math.round((noonOf(exam) - now) / 864e5) : 0;
+  const title = exam ? (toExam ? plural(toExam, 'day') + ' to your exam' : 'Exam day') : 'Your 12-week road';
+  const sum = plural(practised, 'day') + ' practised, ' + plural(met, 'goal') + ' met' + (ahead ? '. ' + plural(ahead, 'square') + ' left to fill.' : '.');
+  return '<section class="panel heat"><div class="ptop"><div><h2>' + title + '</h2><p class="small mute">' + sum + '</p></div>' + (link ? '<a href="#progress">' + (exam ? 'All progress' : 'Set your exam date') + '</a>' : '') + '</div>'
+    + '<div class="hscroll"><div class="hgrid" style="--c:' + cols + '"><div class="hmon" aria-hidden="true">' + months.join('') + '</div><div class="hday" aria-hidden="true"><span>Mon</span><span>Wed</span><span>Fri</span></div>'
+    + '<div class="hcells" role="img" aria-label="' + esc(title + '. ' + sum) + '">' + cells + '</div></div></div>'
+    + '<div class="hfoot"><span class="hinfo" aria-live="polite">Point at or tap a day for details</span><span class="hleg"><i class="h0"></i>Missed<i class="h1"></i><i class="h2"></i>Under goal<i class="h3"></i>Goal met<i class="h4"></i>Double<i class="fut"></i>To come' + (si.frozen.size ? '<i class="h0 fz"></i>Freeze' : '') + '</span></div></section>';
 }
 function bindHeat() {
   const h = $('main').querySelector('.heat'); if (!h) return;
-  const sc = h.querySelector('.hscroll'), info = h.querySelector('.hinfo'), idle = info.textContent; sc.scrollLeft = sc.scrollWidth;
+  const sc = h.querySelector('.hscroll'), info = h.querySelector('.hinfo'), idle = info.textContent, nowC = sc.querySelector('.now');
+  if (nowC) sc.scrollLeft = nowC.offsetLeft - sc.clientWidth / 2;
   const show = (e) => {
     const c = e.target.closest('[data-d]'); if (!c) return;
     const k = c.dataset.d, x = DAYS[k];
-    info.textContent = dayLabel(k) + ': ' + (x ? plural(x.n, 'question') + ' of ' + goalOf(k) + (x.ok != null ? ' · ' + pct(x.ok, x.n) + '% right' : '') + (x.xp ? ' · ' + x.xp + ' XP' : '') : c.classList.contains('fz') ? 'missed, a freeze kept your streak' : 'no practice');
+    info.textContent = dayLabel(k) + ': ' + (k === ME.exam_date ? 'exam day' : k > today() ? 'still to come' : k === today() && !x ? 'today, waiting for you' : x ? plural(x.n, 'question') + ' of ' + goalOf(k) + (x.ok != null ? ' · ' + pct(x.ok, x.n) + '% right' : '') + (x.xp ? ' · ' + x.xp + ' XP' : '') : c.classList.contains('fz') ? 'missed, a freeze kept your streak' : 'no practice');
   };
   sc.addEventListener('pointerover', show); sc.addEventListener('click', show);
   sc.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') info.textContent = idle; });
 }
 function lastDays(n, skip = 0) { let t = 0; const d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() - skip); for (let i = 0; i < n; i++) { t += DAYS[ds(d)]?.n || 0; d.setDate(d.getDate() - 1); } return t; }
 function examHtml(a) {
-  const left = a.n - a.att, noon = (k) => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d, 12); };
+  const left = a.n - a.att, noon = noonOf;
   const first = Object.keys(DAYS).sort()[0], now = noon(today());
   const span = first ? Math.min(14, Math.max(1, Math.round((now - noon(first)) / 864e5) + 1)) : 14, pace = Math.round(lastDays(span) / span);
   let msg = '', goal = 0;
