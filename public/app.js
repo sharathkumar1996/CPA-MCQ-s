@@ -29,7 +29,7 @@ async function api(method, path, body) {
 
 /* ================= state ================= */
 let CFG = { appName: 'MCQ practice', signupCode: false };
-let ME = null, FOLDERS = [], SETS = [], DAILY = {};
+let ME = null, FOLDERS = [], SETS = [], DAILY = {}, DAYS = {}, BADGES = {};
 let MGR = false;
 let OPEN = new Set(LS.get('open', []));
 let KIDS = {}, SETS_IN = {}, FBY = {}, SBY = {};
@@ -59,17 +59,64 @@ function agg(fid) {
 function allAgg() { const r = { n: 0, att: 0, ok: 0, wrong: 0, sets: 0, mast: 0, fl: 0, fx: 0 }; (KIDS[0] || []).forEach((f) => { const a = agg(f.id); for (const k in r) r[k] += a[k]; }); return r; }
 const visibleFolder = (f) => mgrOn() || agg(f.id).sets > 0;
 function pathOf(fid) { const p = []; let f = FBY[fid]; while (f) { p.unshift(f); f = FBY[f.parent_id]; } return p; }
-function streak() {
-  let n = 0; const d = new Date();
-  if ((DAILY[ds(d)] || 0) < ME.goal) d.setDate(d.getDate() - 1);
-  while ((DAILY[ds(d)] || 0) >= ME.goal) { n++; d.setDate(d.getDate() - 1); }
-  return n;
+/* ---------- streaks, points and badges ---------- */
+const FREEZE_EVERY = 7, FREEZE_MAX = 2;
+// Walks every day since the first answer. A day counts when it met the goal set at that time.
+// Every 7 goal days in a row earn a freeze (2 at most); a freeze covers one missed day.
+function streakInfo() {
+  const keys = Object.keys(DAYS).sort(), t = today(), frozen = new Set();
+  let run = 0, best = 0, bank = 0;
+  if (keys.length) {
+    const [y, m, dd] = keys[0].split('-').map(Number);
+    for (const d = new Date(y, m - 1, dd, 12); ds(d) <= t; d.setDate(d.getDate() + 1)) {
+      const k = ds(d);
+      if ((DAYS[k]?.n || 0) >= goalOf(k)) { run++; best = Math.max(best, run); if (run % FREEZE_EVERY === 0 && bank < FREEZE_MAX) bank++; }
+      else if (k === t) break; // today isn't over yet
+      else if (run && bank) { bank--; frozen.add(k); }
+      else run = 0;
+    }
+  }
+  return { cur: run, best, bank, frozen };
+}
+const goalOf = (k) => (k === today() ? ME.goal : DAYS[k]?.goal || ME.goal);
+const streak = () => streakInfo().cur;
+const sumDays = (f) => Object.values(DAYS).reduce((t, d) => t + (f(d) || 0), 0);
+
+const RANKS = [[1, 'Intern'], [4, 'Associate'], [8, 'Senior associate'], [12, 'Assistant manager'], [16, 'Manager'], [20, 'Senior manager'], [25, 'Director'], [30, 'Partner']];
+function levelInfo(xp) {
+  const need = (l) => 50 * l * (l - 1); // points needed to reach level l
+  let lv = 1; while (xp >= need(lv + 1)) lv++;
+  const i = RANKS.findLastIndex((r) => lv >= r[0]);
+  return { lv, rank: RANKS[i][1], next: RANKS[i + 1], from: need(lv), to: need(lv + 1), xp };
+}
+const myLevel = () => levelInfo(sumDays((d) => d.xp));
+
+function badgeList() {
+  const a = allAgg(), n = sumDays((d) => d.n), best = streakInfo().best, top = Math.max(0, ...Object.values(DAYS).map((d) => d.n));
+  return [
+    ['q100', '100', 'First hundred', 'Answer 100 questions', n, 100], ['q500', '500', 'Five hundred', 'Answer 500 questions', n, 500],
+    ['q1000', '1k', 'Thousand club', 'Answer 1,000 questions', n, 1000], ['q2500', '2.5k', 'Unstoppable', 'Answer 2,500 questions', n, 2500],
+    ['st3', '3d', 'Warming up', '3-day streak', best, 3], ['st7', '7d', 'Full week', '7-day streak', best, 7],
+    ['st30', '30d', 'Habit formed', '30-day streak', best, 30], ['st100', '100d', 'Centurion', '100-day streak', best, 100],
+    ['day100', '100', 'Big day', '100 questions in one day', top, 100], ['perfect', '10/10', 'Clean sheet', 'Get a session of 10 or more all right', 0, 1],
+    ['fix10', '10', 'Second chance', 'Fix 10 mistakes', a.fx, 10], ['fix50', '50', 'Error hunter', 'Fix 50 mistakes', a.fx, 50],
+    ['set1', '1', 'First set down', 'Master a set', a.mast, 1], ['set10', '10', 'Ten down', 'Master 10 sets', a.mast, 10],
+    ['set25', '25', 'Set collector', 'Master 25 sets', a.mast, 25], ['cover', '100%', 'Whole syllabus', 'Attempt every question', a.att, Math.max(1, a.n)],
+  ].map(([key, mark, name, how, have, want]) => ({ key, mark, name, how, have: Math.min(have, want), want, at: BADGES[key] }));
+}
+async function syncBadges(extra = []) {
+  const keys = badgeList().filter((b) => !b.at && (b.have >= b.want || extra.includes(b.key))).map((b) => b.key);
+  if (!keys.length) return [];
+  const { added } = await api('POST', '/badges', { keys });
+  added.forEach((b) => { BADGES[b.key] = b.earned_at; });
+  return badgeList().filter((b) => added.some((x) => x.key === b.key));
 }
 
 async function load() {
   await flushPending();
   const j = await api('GET', '/tree');
-  ME = j.me; FOLDERS = j.folders; SETS = j.sets; DAILY = j.daily;
+  ME = j.me; FOLDERS = j.folders; SETS = j.sets; DAILY = j.daily; BADGES = j.badges;
+  DAYS = Object.fromEntries(j.days.map((d) => [d.day, d]));
   index();
 }
 
@@ -106,13 +153,14 @@ async function enter() {
   MGR = isAdmin() && LS.get('mgr', true);
   $('mgr').checked = MGR;
   render();
+  syncBadges().then((b) => { if (b.length) { toast(b.length === 1 ? 'Badge earned: ' + b[0].name : b.length + ' badges earned. See Progress.'); if (location.hash === '#progress') viewProgress(); } }).catch(() => {});
 }
 
 /* ================= render: header + tree ================= */
 function render() {
   $('bAddRoot').classList.toggle('hide', !mgrOn());
   const t = DAILY[today()] || 0, st = streak();
-  $('today').textContent = 'Today ' + t + '/' + ME.goal + (st ? ' · ' + st + '-day streak' : '');
+  $('today').textContent = 'Today ' + t + '/' + ME.goal + (st ? ' · ' + st + '-day streak' : '') + ' · Level ' + myLevel().lv;
   renderTree(); route();
 }
 
@@ -164,6 +212,7 @@ function route() {
   else if ((m = h.match(/^s-(\d+)$/)) && SBY[m[1]]) { pathOf(SBY[m[1]].folder_id).forEach((f) => OPEN.add(f.id)); viewSet(+m[1]); }
   else if (h === 'students' && isAdmin()) viewStudents();
   else if (h === 'account') viewAccount();
+  else if (h === 'progress') viewProgress();
   else if ((m = h.match(/^mistakes(?:-([fs])-(\d+))?$/))) viewMistakes(m[1] && ((m[1] === 'f' ? FBY : SBY)[m[2]]) ? m[1] + '-' + m[2] : '');
   else viewHome();
   $('main').scrollTop = 0;
@@ -245,11 +294,11 @@ function viewHome() {
     $('hNew') && ($('hNew').onclick = () => newFolder(null));
     return;
   }
-  h += statsHtml(a, ' questions') + goBar('all', 0, a);
+  h += statsHtml(a, ' questions') + goBar('all', 0, a) + heatHtml(true);
   if (mgrOn()) h += '<div class="row" style="margin-bottom:14px"><button type="button" id="hNew">+ New top-level folder</button></div>';
   h += childCards(null);
   $('main').innerHTML = h;
-  bindGo(); bindMoves(null);
+  bindGo(); bindMoves(null); bindHeat();
   $('hNew') && ($('hNew').onclick = () => newFolder(null));
 }
 
@@ -341,6 +390,92 @@ async function viewStudents() {
   } catch (e) { $('main').innerHTML = '<p class="err">' + esc(e.message) + '</p>'; }
 }
 
+/* ---------- progress page ---------- */
+const dayLabel = (k, o = { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }) => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d, 12).toLocaleDateString(undefined, o); };
+const plural = (n, w) => n.toLocaleString() + ' ' + w + (n === 1 ? '' : 's');
+function heatHtml(link) {
+  const si = streakInfo(), t = today(), end = new Date(); end.setHours(12, 0, 0, 0);
+  const d = new Date(end); d.setDate(d.getDate() - d.getDay() - 52 * 7); // 53 columns, weeks start on Sunday
+  let cells = '', months = '', total = 0, active = 0, lastM = -1, lastCol = -9;
+  for (let i = 0; ds(d) <= t; i++, d.setDate(d.getDate() + 1)) {
+    const k = ds(d), n = DAYS[k]?.n || 0, g = goalOf(k), col = Math.floor(i / 7);
+    if (i % 7 === 0 && d.getMonth() !== lastM) {
+      if (lastM !== -1 && col - lastCol >= 3 && col < 52 || lastM === -1 && d.getDate() <= 14) { months += '<span style="grid-column:' + (col + 1) + '">' + d.toLocaleDateString(undefined, { month: 'short' }) + '</span>'; lastCol = col; }
+      lastM = d.getMonth();
+    }
+    const lv = !n ? 0 : n < g / 2 ? 1 : n < g ? 2 : n < g * 2 ? 3 : 4;
+    total += n; if (n) active++;
+    cells += '<i data-d="' + k + '" class="h' + lv + (si.frozen.has(k) ? ' fz' : '') + (k === t ? ' now' : '') + '"></i>';
+  }
+  const sum = plural(total, 'question') + ' answered on ' + plural(active, 'day') + ' in the last year';
+  return '<section class="panel heat"><div class="ptop"><h2>' + sum + '</h2>' + (link ? '<a href="#progress">All progress</a>' : '') + '</div>'
+    + '<div class="hscroll"><div class="hgrid"><div class="hmon" aria-hidden="true">' + months + '</div><div class="hday" aria-hidden="true"><span>Mon</span><span>Wed</span><span>Fri</span></div>'
+    + '<div class="hcells" role="img" aria-label="' + esc(sum) + '. Current streak ' + plural(si.cur, 'day') + '.">' + cells + '</div></div></div>'
+    + '<div class="hfoot"><span class="hinfo" aria-live="polite">Point at or tap a day for details</span><span class="hleg"><i class="h0"></i>None<i class="h1"></i><i class="h2"></i>Under goal<i class="h3"></i>Goal met<i class="h4"></i>Double' + (si.frozen.size ? '<i class="h0 fz"></i>Freeze used' : '') + '</span></div></section>';
+}
+function bindHeat() {
+  const h = $('main').querySelector('.heat'); if (!h) return;
+  const sc = h.querySelector('.hscroll'), info = h.querySelector('.hinfo'), idle = info.textContent; sc.scrollLeft = sc.scrollWidth;
+  const show = (e) => {
+    const c = e.target.closest('[data-d]'); if (!c) return;
+    const k = c.dataset.d, x = DAYS[k];
+    info.textContent = dayLabel(k) + ': ' + (x ? plural(x.n, 'question') + ' of ' + goalOf(k) + (x.ok != null ? ' · ' + pct(x.ok, x.n) + '% right' : '') + (x.xp ? ' · ' + x.xp + ' XP' : '') : c.classList.contains('fz') ? 'missed, a freeze kept your streak' : 'no practice');
+  };
+  sc.addEventListener('pointerover', show); sc.addEventListener('click', show);
+  sc.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') info.textContent = idle; });
+}
+function lastDays(n, skip = 0) { let t = 0; const d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() - skip); for (let i = 0; i < n; i++) { t += DAYS[ds(d)]?.n || 0; d.setDate(d.getDate() - 1); } return t; }
+function examHtml(a) {
+  const left = a.n - a.att, noon = (k) => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d, 12); };
+  const first = Object.keys(DAYS).sort()[0], now = noon(today());
+  const span = first ? Math.min(14, Math.max(1, Math.round((now - noon(first)) / 864e5) + 1)) : 14, pace = Math.round(lastDays(span) / span);
+  let msg = '', goal = 0;
+  if (!ME.exam_date) msg = 'Set your exam date to see how many new questions a day will get you through the whole bank in time.';
+  else {
+    const days = Math.round((noon(ME.exam_date) - now) / 864e5);
+    if (days < 0) msg = 'That date has passed. Set your next exam date.';
+    else if (!days) msg = '<b>Exam day.</b> Good luck!';
+    else if (!left) msg = '<b>' + plural(days, 'day') + ' to go.</b> You\'ve attempted every question. Use the time on mistakes and flagged questions.';
+    else {
+      const rev = days > 28 ? 14 : 0, need = Math.ceil(left / (days - rev));
+      msg = '<b>' + plural(days, 'day') + ' to go.</b> ' + plural(left, 'question') + ' not tried yet: <b>' + need + ' new a day</b> covers them all' + (rev ? ' and leaves the last 14 days for revision' : '') + '. You\'ve averaged ' + pace + ' a day over the last ' + plural(span, 'day') + ', repeats included.';
+      if (need > ME.goal && need <= 500) goal = need;
+    }
+  }
+  return '<section class="panel"><div class="ptop"><h2>Exam countdown</h2></div><div class="exam"><label>Exam date<input type="date" id="xDate" value="' + esc(ME.exam_date || '') + '"></label><p>' + msg + '</p>' + (goal ? '<button type="button" id="xGoal" data-g="' + goal + '">Set daily goal to ' + goal + '</button>' : '') + '</div></section>';
+}
+function moduleRows() {
+  const out = [];
+  (KIDS[0] || []).filter(visibleFolder).forEach((f) => { const k = (KIDS[f.id] || []).filter(visibleFolder); (k.length ? k : [f]).forEach((x) => out.push([x, k.length ? f.name : '', agg(x.id)])); });
+  return out;
+}
+function viewProgress() {
+  const a = allAgg(), si = streakInfo(), lv = myLevel(), t = DAILY[today()] || 0, wk = lastDays(7), pw = lastDays(7, 7), left = lv.to - lv.xp;
+  const st = (lab, num, sub, bar) => '<div class="st"><div class="lab">' + lab + '</div><div class="num">' + num + '</div>' + (bar ?? '') + '<div class="sub">' + sub + '</div></div>';
+  const toFreeze = FREEZE_EVERY - si.cur % FREEZE_EVERY;
+  let h = '<div class="vh"><h1>Progress</h1></div><div class="stats">'
+    + st('Level ' + lv.lv, lv.rank, left.toLocaleString() + ' XP to level ' + (lv.lv + 1) + (lv.next ? '. ' + lv.next[1] + ' at level ' + lv.next[0] : ''), '<div class="bar"><i style="width:' + pct(lv.xp - lv.from, lv.to - lv.from) + '%"></i></div>').replace('class="num"', 'class="num rank"')
+    + st('Current streak', plural(si.cur, 'day'), t >= ME.goal ? 'Today\'s goal is met' : (ME.goal - t) + ' more today to ' + (si.cur ? 'keep it going' : 'start one'))
+    + st('Longest streak', plural(si.best, 'day'), 'Freezes saved: ' + si.bank + ' of ' + FREEZE_MAX + (si.bank < FREEZE_MAX ? '. Next in ' + plural(toFreeze, 'goal day') : ''))
+    + st('Last 7 days', wk.toLocaleString(), 'questions, ' + pw.toLocaleString() + ' the week before') + '</div>'
+    + heatHtml(false) + examHtml(a);
+  const rows = moduleRows();
+  if (rows.length) h += '<h2 class="sec">By module</h2><div class="scroll"><table class="weak"><thead><tr><th>Module</th><th>Attempted</th><th>Accuracy (latest try)</th><th>Mistakes</th><th>Sets mastered</th></tr></thead><tbody>'
+    + rows.map(([f, p, x]) => '<tr><td><a href="#f-' + f.id + '">' + esc(f.name) + '</a>' + (p ? '<div class="small mute">' + esc(p) + '</div>' : '') + '</td><td>' + pct(x.att, x.n) + '%<div class="bar" style="max-width:140px"><i style="width:' + pct(x.att, x.n) + '%"></i></div></td><td>'
+      + (x.att ? pct(x.ok, x.att) + '%<div class="bar g" style="max-width:140px"><i style="width:' + pct(x.ok, x.att) + '%"></i></div>' : '–') + '</td><td>' + (x.wrong ? '<a href="#mistakes-f-' + f.id + '">' + x.wrong + '</a>' : '0') + '</td><td>' + x.mast + ' of ' + x.sets + '</td></tr>').join('') + '</tbody></table></div>';
+  const bs = badgeList();
+  h += '<h2 class="sec">Badges (' + bs.filter((b) => b.at).length + ' of ' + bs.length + ')</h2><div class="badges">' + bs.map((b) => '<div class="bdg' + (b.at ? ' on' : '') + '"><span class="medal" aria-hidden="true">' + b.mark + '</span><div><b>' + b.name + '</b><div class="small mute">' + b.how + '</div>'
+    + (b.at ? '<div class="small got">Earned ' + new Date(b.at).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) + '</div>' : b.want > 1 ? '<div class="small mute">' + b.have.toLocaleString() + ' of ' + b.want.toLocaleString() + '</div>' : '<div class="small mute">Not yet</div>') + '</div></div>').join('') + '</div>'
+    + '<details class="how"><summary>How points and streaks work</summary><ul><li>New question right: 10 XP. Wrong: 2 XP.</li><li>Fixing a mistake: 15 XP after a gap of 12 hours or more, 5 XP sooner.</li><li>Getting a known question right again: 8 XP after 3 days or more, 2 XP sooner.</li><li>A day counts towards your streak when you meet your daily goal. Every 7 goal days in a row earn a freeze, which covers one missed day.</li><li>Days before points were added are estimated at 8 XP a question.</li></ul></details>';
+  $('main').innerHTML = h;
+  bindHeat();
+  const save = async (b) => { try { ME = (await api('PATCH', '/me', b)).me; toast('Saved'); const y = $('main').scrollTop; render(); $('main').scrollTop = y; } catch (e) { toast(e.message); } };
+  // Saved on leaving the box: typing a year by hand fires "change" on every digit.
+  $('xDate').onblur = (e) => { if (e.target.validity.badInput) return; if (e.target.value !== (ME.exam_date || '')) save({ exam_date: e.target.value }); };
+  $('xDate').onkeydown = (e) => { if (e.key === 'Enter') e.target.blur(); };
+  $('xGoal') && ($('xGoal').onclick = (e) => save({ goal: +e.target.dataset.g }));
+}
+
 function viewAccount() {
   $('main').innerHTML = '<div class="vh"><h1>Account</h1></div><p class="mute">' + esc(ME.email) + (isAdmin() ? ' · Admin' : '') + '</p>'
     + '<form class="form" id="acc"><label>Name<input id="cName" maxlength="100" value="' + esc(ME.name) + '"></label>'
@@ -361,7 +496,7 @@ function viewAccount() {
     catch (err) { $('pErr').textContent = err.message; }
   };
   $('out').onclick = async () => { await api('POST', '/auth/logout', {}).catch(() => {}); ME = null; location.hash = ''; showAuth(); };
-  $('wipe').onclick = () => confirmDo('Reset your progress?', 'All your answers, accuracy, flags and streak will be erased. Questions stay. This can\'t be undone.', 'Reset progress', async () => { await api('DELETE', '/me/progress'); });
+  $('wipe').onclick = () => confirmDo('Reset your progress?', 'All your answers, accuracy, flags, streak, points and badges will be erased. Questions stay. This can\'t be undone.', 'Reset progress', async () => { await api('DELETE', '/me/progress'); });
 }
 
 /* ================= mistakes / review ================= */
@@ -601,7 +736,7 @@ async function startPractice(kind, id, pick, size) {
 }
 function begin(title, items) {
   items.forEach((it) => { it.ord = it.shuffle_o ? shuffled(it.o.length) : [...it.o.keys()]; });
-  S = { title, items, i: 0, pick: items.map(() => null), t0: Date.now() };
+  S = { title, items, i: 0, pick: items.map(() => null), t0: Date.now(), xp: 0, run: 0, xp0: sumDays((d) => d.xp), met0: (DAILY[today()] || 0) >= ME.goal, saves: [] };
   $('prac').classList.remove('hide');
   showQ();
 }
@@ -610,7 +745,7 @@ function showQ() {
   const it = S.items[S.i], ch = S.pick[S.i];
   const done = S.pick.filter((p) => p != null).length, right = S.items.filter((x, i) => S.pick[i] === x.a).length;
   $('pPath').textContent = S.title;
-  $('pScore').textContent = right + ' / ' + done + ' right';
+  $('pScore').textContent = right + ' / ' + done + ' right' + (S.run >= 3 ? ' · ' + S.run + ' in a row' : '');
   $('pBar').style.width = (done / S.items.length) * 100 + '%';
   const set = SBY[it.set_id];
   $('pIdx').textContent = 'Question ' + (S.i + 1) + ' of ' + S.items.length + (set && S.title !== set.title ? ' · ' + set.title : '') + (it.skips && ch == null ? ' · skipped earlier' : '');
@@ -641,13 +776,16 @@ function answer(oi) {
   const s = SBY[it.set_id];
   if (s) { if (!it.seen) { s.attempted++; if (ok) s.correct++; } else if (it.last !== ok) s.correct += ok ? 1 : -1; }
   it.seen = true; it.last = ok;
-  DAILY[today()] = (DAILY[today()] || 0) + 1;
+  const k = today(), sess = S, dd = (DAYS[k] ??= { day: k, n: 0, ok: 0, xp: 0, goal: ME.goal });
+  DAILY[k] = (DAILY[k] || 0) + 1;
+  dd.n = DAILY[k]; dd.goal = ME.goal; if (dd.ok != null && ok) dd.ok++;
+  S.run = ok ? S.run + 1 : 0;
   showQ();
-  saveAnswer({ question_id: it.id, choice: oi, day: today() });
+  sess.saves.push(saveAnswer({ question_id: it.id, choice: oi, day: k }).then((r) => { if (r?.xp) { sess.xp += r.xp; dd.xp = (dd.xp || 0) + r.xp; } }));
 }
 // Answers that couldn't reach the server are kept in this browser and sent again later.
 function saveAnswer(a) {
-  api('POST', '/answer', a).then(flushPending).catch((e) => {
+  return api('POST', '/answer', a).then((r) => { flushPending(); return r; }).catch((e) => {
     if (/not found/i.test(e.message)) return;
     const q = LS.get('pending', []); q.push(a); LS.set('pending', q.slice(-500));
     toast('Offline? Your answer is kept and will be saved when the connection is back.');
@@ -690,6 +828,20 @@ function finish() {
   $('dTxt').textContent = right + ' of ' + done.length + ' right in about ' + min + ' min.' + (left ? ' ' + left + ' not answered.' : '') + (flagged ? ' ' + flagged + ' flagged.' : '') + ' Today: ' + (DAILY[today()] || 0) + ' of ' + ME.goal + ' questions.';
   S.miss = done.filter((x) => x.p !== x.it.a).map((x) => x.it);
   $('dRetry').disabled = !S.miss.length;
+  $('dGame').innerHTML = '';
+  rewards(S, done.length >= 10 && right === done.length && !left);
+}
+// Points come back with each saved answer, so wait for those before showing the total.
+async function rewards(sess, perfect) {
+  await Promise.allSettled(sess.saves);
+  let won = []; try { won = await syncBadges(perfect ? ['perfect'] : []); } catch { /* picked up next time the app opens */ }
+  if (S !== sess) { if (won.length) toast('Badge earned: ' + won.map((b) => b.name).join(', ')); return; }
+  const was = levelInfo(sess.xp0), lv = levelInfo(sess.xp0 + sess.xp), si = streakInfo(), out = [];
+  if (!sess.met0 && (DAILY[today()] || 0) >= ME.goal) out.push('Daily goal met. Your streak is ' + plural(si.cur, 'day') + '.');
+  if (lv.lv > was.lv) out.push('Level up: you\'re now level ' + lv.lv + ', ' + lv.rank + '.');
+  won.forEach((b) => out.push('Badge earned: ' + b.name + '.'));
+  $('dGame').innerHTML = (sess.xp ? '<div class="xp"><b>+' + sess.xp + ' XP</b><div class="bar"><i style="width:' + pct(lv.xp - lv.from, lv.to - lv.from) + '%"></i></div><span class="small mute">Level ' + lv.lv + ' · ' + (lv.to - lv.xp).toLocaleString() + ' XP to level ' + (lv.lv + 1) + '</span></div>' : '')
+    + out.map((x) => '<p class="win">' + esc(x) + '</p>').join('');
 }
 function exitPractice() {
   if (S && S.pick.some((p) => p != null) && $('pDone').classList.contains('hide')) { finish(); return; }

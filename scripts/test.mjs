@@ -2,12 +2,12 @@
 //   TEST_DATABASE_URL=postgres://... npm test
 import pg from 'pg';
 import assert from 'node:assert/strict';
-import { handle } from '../server/app.mjs';
+import { handle, xpFor, SCHEMA } from '../server/app.mjs';
 
 const pool = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
 const db = { q: async (t, p = []) => (await pool.query(t, p)).rows };
 const env = { SESSION_SECRET: 'test-secret-test-secret-123', ADMIN_EMAILS: 'admin@x.com', SIGNUP_CODE: 'CODE1' };
-await pool.query('DROP TABLE IF EXISTS flags, daily, attempts, questions, sets, folders, users CASCADE');
+await pool.query('DROP TABLE IF EXISTS badges, flags, daily, attempts, questions, sets, folders, users CASCADE');
 
 function client() {
   let ck = '';
@@ -52,6 +52,20 @@ assert.equal(Object.values(r.j.daily)[0], 2);
 r = await S('GET', `/practice?folder=${p3.id}&pick=wrong`); assert.deepEqual(r.j.items.map((i) => i.q), ['Q2']);
 r = await S('GET', `/practice?folder=${p3.id}&pick=new&size=1`); assert.deepEqual(r.j.items.map((i) => i.q), ['Q3']);
 
+// points: 10 for a new right answer, 2 for a wrong one; quick repeats earn little, spaced ones more
+const ago = (h) => new Date(Date.now() - h * 36e5);
+assert.deepEqual([xpFor(true, null), xpFor(false, null), xpFor(true, { last_correct: false, updated_at: ago(1) }), xpFor(true, { last_correct: false, updated_at: ago(13) }), xpFor(true, { last_correct: true, updated_at: ago(1) }), xpFor(true, { last_correct: true, updated_at: ago(80) })], [10, 2, 5, 15, 2, 8]);
+r = await S('GET', '/tree'); assert.deepEqual(r.j.days.map((d) => [d.n, d.ok, d.xp, d.goal]), [[2, 1, 12, 20]]);
+r = await S('POST', '/badges', { keys: ['q100', 'nope', 'q100'] }); assert.deepEqual(r.j.added.map((b) => b.key), ['q100']);
+r = await S('POST', '/badges', { keys: ['q100'] }); assert.equal(r.j.added.length, 0);
+r = await S('GET', '/tree'); assert.ok(r.j.badges.q100);
+
+// days saved before points existed: goal and estimated points are filled in once, accuracy stays unknown
+const uidS = (await S('GET', '/me')).j.me.id;
+await pool.query("INSERT INTO daily(user_id,day,n) VALUES($1,'2026-01-05',10)", [uidS]);
+for (let i = 0; i < 2; i++) for (const st of SCHEMA.split(';').map((x) => x.trim()).filter(Boolean)) await db.q(st);
+r = await S('GET', '/tree'); assert.deepEqual(r.j.days[0], { day: '2026-01-05', n: 10, ok: null, xp: 80, goal: 20 }); assert.equal(r.j.days[1].xp, 12);
+
 // flags, review, fixed mistakes
 r = await S('POST', '/flag', { question_id: q1.id, flagged: true }); assert.equal(r.j.flagged, true);
 r = await S('GET', '/tree'); assert.equal(r.j.sets[0].flagged, 1);
@@ -87,6 +101,10 @@ r = await S2('POST', '/auth/login', { email: 's@x.com', password: tmp }); assert
 
 // settings + cascade delete
 r = await A('PATCH', '/me', { goal: 30, mastery: 90 }); assert.equal(r.j.me.goal, 30);
+r = await A('PATCH', '/me', { exam_date: '2027-03-15' }); assert.equal(r.j.me.exam_date, '2027-03-15');
+r = await A('PATCH', '/me', { goal: 30 }); assert.equal(r.j.me.exam_date, '2027-03-15', 'kept');
+r = await A('PATCH', '/me', { exam_date: '2027-02-31' }); assert.equal(r.s, 400);
+r = await A('PATCH', '/me', { exam_date: '' }); assert.equal(r.j.me.exam_date, null);
 r = await A('PATCH', '/me', { goal: 0 }); assert.equal(r.s, 400);
 await A('DELETE', '/folders/' + p3.id);
 r = await A('GET', '/tree'); assert.equal(r.j.folders.length + r.j.sets.length, 0);

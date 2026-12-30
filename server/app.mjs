@@ -3,6 +3,9 @@
 // `db.q(text, params)` must return an array of row objects (Neon in production, pg locally).
 import crypto from 'node:crypto';
 
+// Days answered before points existed get this many points per question (an estimate).
+const OLD_XP = 8;
+
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (
   id SERIAL PRIMARY KEY,
@@ -69,7 +72,29 @@ CREATE TABLE IF NOT EXISTS daily (
   n INT NOT NULL DEFAULT 0,
   PRIMARY KEY (user_id, day)
 );
+ALTER TABLE daily ADD COLUMN IF NOT EXISTS ok INT;
+ALTER TABLE daily ADD COLUMN IF NOT EXISTS xp INT;
+ALTER TABLE daily ADD COLUMN IF NOT EXISTS goal INT;
+UPDATE daily d SET goal=u.goal, xp=COALESCE(d.xp, d.n*${OLD_XP}) FROM users u WHERE u.id=d.user_id AND d.goal IS NULL;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS exam_date DATE;
+CREATE TABLE IF NOT EXISTS badges (
+  user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  key TEXT NOT NULL,
+  earned_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, key)
+);
 `;
+
+// Points for one answer. `prev` is the learner's attempt on this question before it (null if new).
+// Quick repeats earn little, so re-answering the same questions over and over isn't worth it.
+export function xpFor(correct, prev, now = Date.now()) {
+  if (!correct) return 2;
+  if (!prev) return 10;
+  const hours = (now - new Date(prev.updated_at)) / 36e5;
+  if (!prev.last_correct) return hours >= 12 ? 15 : 5; // fixed a mistake, best after a gap
+  return hours >= 72 ? 8 : 2; // spaced revision
+}
+const BADGE_KEYS = new Set(['q100', 'q500', 'q1000', 'q2500', 'st3', 'st7', 'st30', 'st100', 'day100', 'fix10', 'fix50', 'set1', 'set10', 'set25', 'perfect', 'cover']);
 
 /* ---------------- helpers ---------------- */
 class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
@@ -123,6 +148,7 @@ function sessionCookie(req, value, maxAge) {
 const str = (v, max = 2000) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 const int = (v) => { if (v === null || v === undefined || v === '') return null; const n = Number(v); return Number.isInteger(n) ? n : null; };
 const bool = (v) => v === true || v === 'true' || v === 1;
+const ME_COLS = "id,email,name,role,active,goal,mastery,to_char(exam_date,'YYYY-MM-DD') AS exam_date";
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 function clientDay(v) {
   // Use the learner's local date when it's plausible (within 2 days of the server's clock).
@@ -210,7 +236,7 @@ async function route(req, db, env) {
   /* ---------- session ---------- */
   const sess = verify(cookie(req, 'sess'), secret);
   if (!sess) fail(401, 'Please log in');
-  const [me] = await db.q('SELECT id,email,name,role,active,goal,mastery FROM users WHERE id=$1', [sess.uid]);
+  const [me] = await db.q('SELECT ' + ME_COLS + ' FROM users WHERE id=$1', [sess.uid]);
   if (!me || !me.active) fail(401, 'Please log in');
   const admin = me.role === 'admin';
   const needAdmin = () => { if (!admin) fail(403, 'Only the admin can do this'); };
@@ -221,6 +247,11 @@ async function route(req, db, env) {
     const goal = int(body.goal), mastery = int(body.mastery), name = str(body.name, 100);
     if (goal !== null && (goal < 1 || goal > 500)) fail(400, 'Daily goal must be 1–500');
     if (mastery !== null && (mastery < 50 || mastery > 100)) fail(400, 'Mastery must be 50–100%');
+    if (body.exam_date !== undefined) {
+      const ex = body.exam_date || null;
+      if (ex !== null && !(typeof ex === 'string' && DAY_RE.test(ex) && !Number.isNaN(Date.parse(ex)) && new Date(ex).toISOString().startsWith(ex))) fail(400, 'Enter a valid exam date');
+      await db.q('UPDATE users SET exam_date=$1::date WHERE id=$2', [ex, me.id]);
+    }
     if (body.password !== undefined) {
       const [u] = await db.q('SELECT pass FROM users WHERE id=$1', [me.id]);
       if (!checkPass(String(body.current || ''), u.pass)) fail(400, 'Current password is not right');
@@ -228,13 +259,14 @@ async function route(req, db, env) {
       await db.q('UPDATE users SET pass=$1 WHERE id=$2', [hashPass(String(body.password)), me.id]);
     }
     await db.q('UPDATE users SET goal=COALESCE($1,goal), mastery=COALESCE($2,mastery), name=COALESCE(NULLIF($3,\'\'),name) WHERE id=$4', [goal, mastery, name, me.id]);
-    const [u] = await db.q('SELECT id,email,name,role,active,goal,mastery FROM users WHERE id=$1', [me.id]);
+    const [u] = await db.q('SELECT ' + ME_COLS + ' FROM users WHERE id=$1', [me.id]);
     return json({ me: u });
   }
   if (path === '/me/progress' && method === 'DELETE') {
     await db.q('DELETE FROM attempts WHERE user_id=$1', [me.id]);
     await db.q('DELETE FROM flags WHERE user_id=$1', [me.id]);
     await db.q('DELETE FROM daily WHERE user_id=$1', [me.id]);
+    await db.q('DELETE FROM badges WHERE user_id=$1', [me.id]);
     return json({ ok: true });
   }
 
@@ -254,9 +286,18 @@ async function route(req, db, env) {
       LEFT JOIN flags fl ON fl.question_id=q.id AND fl.user_id=$1
       WHERE $2 OR s.published
       GROUP BY s.id ORDER BY s.sort,s.id`, [me.id, admin]);
-    const days = await db.q("SELECT to_char(day,'YYYY-MM-DD') AS day,n FROM daily WHERE user_id=$1 AND day > CURRENT_DATE - 400", [me.id]);
+    const days = await db.q("SELECT to_char(day,'YYYY-MM-DD') AS day,n,ok,xp,goal FROM daily WHERE user_id=$1 ORDER BY 1", [me.id]);
     const daily = {}; days.forEach((d) => { daily[d.day] = d.n; });
-    return json({ me, folders, sets, daily });
+    const badges = {}; (await db.q('SELECT key,earned_at FROM badges WHERE user_id=$1', [me.id])).forEach((b) => { badges[b.key] = b.earned_at; });
+    return json({ me, folders, sets, daily, days, badges });
+  }
+
+  /* ---------- badges: the page works out what was earned, this keeps it for good ---------- */
+  if (path === '/badges' && method === 'POST') {
+    const keys = [...new Set(Array.isArray(body.keys) ? body.keys : [])].filter((k) => BADGE_KEYS.has(k));
+    if (!keys.length) fail(400, 'No badges');
+    const added = await db.q('INSERT INTO badges(user_id,key) SELECT $1, jsonb_array_elements_text($2::jsonb) ON CONFLICT DO NOTHING RETURNING key,earned_at', [me.id, JSON.stringify(keys)]);
+    return json({ added });
   }
 
   /* ---------- folders (admin) ---------- */
@@ -433,17 +474,19 @@ async function route(req, db, env) {
   if (path === '/answer' && method === 'POST') {
     const qid = int(body.question_id), choice = int(body.choice);
     if (qid === null || choice === null) fail(400, 'Missing answer');
-    const [q] = await db.q('SELECT q.answer FROM questions q JOIN sets s ON s.id=q.set_id WHERE q.id=$1 AND ($2 OR s.published)', [qid, admin]);
+    const [q] = await db.q('SELECT q.answer,a.last_correct,a.updated_at FROM questions q JOIN sets s ON s.id=q.set_id LEFT JOIN attempts a ON a.question_id=q.id AND a.user_id=$3 WHERE q.id=$1 AND ($2 OR s.published)', [qid, admin, me.id]);
     if (!q) fail(404, 'Question not found');
     const correct = choice === q.answer;
+    const xp = xpFor(correct, q.updated_at ? q : null);
     await db.q(`INSERT INTO attempts(user_id,question_id,tries,right_count,last_correct,last_choice,wrong_ever,last_wrong_at,updated_at)
       VALUES($1,$2,1,$3,$4,$5,NOT $4,CASE WHEN $4 THEN NULL ELSE now() END,now())
       ON CONFLICT (user_id,question_id) DO UPDATE SET tries=attempts.tries+1, right_count=attempts.right_count+$3, last_correct=$4,
         last_choice=$5, wrong_ever=attempts.wrong_ever OR NOT $4,
         last_wrong_at=CASE WHEN $4 THEN attempts.last_wrong_at ELSE now() END, updated_at=now()`,
       [me.id, qid, correct ? 1 : 0, correct, choice]);
-    await db.q(`INSERT INTO daily(user_id,day,n) VALUES($1,$2::date,1) ON CONFLICT (user_id,day) DO UPDATE SET n=daily.n+1`, [me.id, clientDay(body.day)]);
-    return json({ correct, answer: q.answer });
+    await db.q(`INSERT INTO daily(user_id,day,n,ok,xp,goal) VALUES($1,$2::date,1,$3,$4,$5) ON CONFLICT (user_id,day) DO UPDATE
+      SET n=daily.n+1, ok=daily.ok+$3, xp=COALESCE(daily.xp,daily.n*${OLD_XP})+$4, goal=$5`, [me.id, clientDay(body.day), correct ? 1 : 0, xp, me.goal]);
+    return json({ correct, answer: q.answer, xp });
   }
 
   /* ---------- admin: learners ---------- */
