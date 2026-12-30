@@ -12,6 +12,8 @@ const LS = {
   get(k, d) { try { const v = localStorage.getItem('mcq.' + k); return v ? JSON.parse(v) : d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem('mcq.' + k, JSON.stringify(v)); } catch { /* ignore */ } },
 };
+const applyTheme = () => { document.documentElement.style.colorScheme = { light: 'light', dark: 'dark' }[LS.get('theme', '')] || ''; };
+applyTheme();
 let toastT;
 function toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), 3500); }
 
@@ -130,7 +132,7 @@ function setTab(s) {
   $('aPass').autocomplete = s ? 'new-password' : 'current-password';
   $('aErr').textContent = '';
 }
-function showAuth() { $('shell').classList.add('hide'); $('prac').classList.add('hide'); $('auth').classList.remove('hide'); }
+function showAuth() { $('boot').classList.add('hide'); $('shell').inert = false; $('shell').classList.add('hide'); $('prac').classList.add('hide'); $('auth').classList.remove('hide'); }
 $('tLogin').onclick = () => setTab(false);
 $('tSign').onclick = () => setTab(true);
 $('fAuth').onsubmit = async (e) => {
@@ -148,8 +150,9 @@ $('fAuth').onsubmit = async (e) => {
 
 async function enter() {
   await load();
-  $('auth').classList.add('hide'); $('shell').classList.remove('hide');
-  $('mgrW').classList.toggle('hide', !isAdmin()); $('lStu').classList.toggle('hide', !isAdmin());
+  $('boot').classList.add('hide'); $('auth').classList.add('hide'); $('shell').classList.remove('hide');
+  $('mgrW').classList.toggle('hide', !isAdmin());
+  if ((KIDS[0] || []).length === 1) OPEN.add(KIDS[0][0].id); // a single course is always open
   MGR = isAdmin() && LS.get('mgr', true);
   $('mgr').checked = MGR;
   render();
@@ -160,7 +163,8 @@ async function enter() {
 function render() {
   $('bAddRoot').classList.toggle('hide', !mgrOn());
   const t = DAILY[today()] || 0, st = streak();
-  $('today').textContent = 'Today ' + t + '/' + ME.goal + (st ? ' · ' + st + '-day streak' : '') + ' · Level ' + myLevel().lv;
+  $('today').innerHTML = '<span class="wide-only">Today </span>' + t + '/' + ME.goal + (st ? ' · ' + st + '-day streak' : '') + '<span class="wide-only"> · Level ' + myLevel().lv + '</span>';
+  $('lStu').classList.toggle('hide', !mgrOn());
   renderTree(); route();
 }
 
@@ -169,12 +173,12 @@ function renderTree() {
   const cur = location.hash;
   const q = TF.toLowerCase();
   const match = (s) => !q || s.title.toLowerCase().includes(q);
-  const branch = (pid) => {
+  const branch = (pid, all) => {
     const fs = (KIDS[pid] || []).filter(visibleFolder);
-    const ss = pid ? (SETS_IN[pid] || []).filter(match) : [];
+    const ss = pid ? (SETS_IN[pid] || []).filter((x) => all || match(x)) : [];
     let h = '';
     for (const f of fs) {
-      const inner = branch(f.id);
+      const inner = branch(f.id, all || q && f.name.toLowerCase().includes(q));
       if (q && !inner) continue;
       const open = q || OPEN.has(f.id);
       const a = agg(f.id);
@@ -190,7 +194,7 @@ function renderTree() {
     return h;
   };
   const h = branch(0);
-  $('tree').innerHTML = h ? '<ul>' + h + '</ul>' : '<p class="small mute" style="padding:8px">' + (q ? 'No sets match.' : mgrOn() ? 'No folders yet. Add one with + Folder.' : 'Nothing published yet.') + '</p>';
+  $('tree').innerHTML = h ? '<ul>' + h + '</ul>' : '<p class="small mute" style="padding:8px">' + (q ? 'Nothing matches that search.' : mgrOn() ? 'No folders yet. Add one with + Folder.' : 'Nothing published yet.') + '</p>';
 }
 $('tree').onclick = (e) => {
   const t = e.target.closest('[data-tog]');
@@ -198,6 +202,7 @@ $('tree').onclick = (e) => {
   if (e.target.closest('a')) document.body.classList.remove('menu');
 };
 $('tf').oninput = (e) => { TF = e.target.value.trim(); renderTree(); };
+$('scrim').onclick = () => document.body.classList.remove('menu');
 $('bMenu').onclick = () => document.body.classList.toggle('menu');
 $('mgr').onchange = (e) => { MGR = e.target.checked; LS.set('mgr', MGR); render(); };
 $('bAddRoot').onclick = () => newFolder(null);
@@ -208,6 +213,8 @@ $('main').addEventListener('pointerdown', () => document.body.classList.remove('
 function route() {
   const h = location.hash.slice(1);
   let m;
+  const tab = /^mistakes/.test(h) ? 'mistakes' : ['progress', 'students', 'account'].includes(h) ? h : '';
+  document.querySelectorAll('#nav a').forEach((a) => { if (a.hash.slice(1) === tab) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
   if ((m = h.match(/^f-(\d+)$/)) && FBY[m[1]]) { pathOf(+m[1]).forEach((f) => OPEN.add(f.id)); viewFolder(+m[1]); }
   else if ((m = h.match(/^s-(\d+)$/)) && SBY[m[1]]) { pathOf(SBY[m[1]].folder_id).forEach((f) => OPEN.add(f.id)); viewSet(+m[1]); }
   else if (h === 'students' && isAdmin()) viewStudents();
@@ -216,54 +223,58 @@ function route() {
   else if ((m = h.match(/^mistakes(?:-([fs])-(\d+))?$/))) viewMistakes(m[1] && ((m[1] === 'f' ? FBY : SBY)[m[2]]) ? m[1] + '-' + m[2] : '');
   else viewHome();
   $('main').scrollTop = 0;
+  const h1 = $('main').querySelector('h1'); document.title = (h1 && tab + h ? h1.textContent + ' · ' : '') + CFG.appName;
 }
 
 /* ================= views ================= */
-function statsHtml(a, scope) {
-  const t = DAILY[today()] || 0, st = streak();
-  return '<div class="stats">'
-    + '<div class="st"><div class="lab">Questions attempted</div><div class="num">' + pct(a.att, a.n) + '%</div><div class="bar"><i style="width:' + pct(a.att, a.n) + '%"></i></div><div class="sub">' + a.att + ' of ' + a.n + scope + '</div></div>'
-    + '<div class="st"><div class="lab">Accuracy (latest try)</div><div class="num">' + (a.att ? pct(a.ok, a.att) + '%' : '–') + '</div><div class="bar g"><i style="width:' + pct(a.ok, a.att) + '%"></i></div><div class="sub">' + (a.att ? a.ok + ' right, ' + a.wrong + ' to revisit' : 'Answer a few to see this') + '</div></div>'
-    + '<div class="st"><div class="lab">Sets mastered</div><div class="num">' + a.mast + '</div><div class="bar g"><i style="width:' + pct(a.mast, a.sets) + '%"></i></div><div class="sub">of ' + a.sets + (a.sets === 1 ? ' set' : ' sets') + ' (≥' + ME.mastery + '%)</div></div>'
-    + '<div class="st"><div class="lab">Today</div><div class="num">' + t + ' / ' + ME.goal + '</div><div class="bar"><i style="width:' + Math.min(100, pct(t, ME.goal)) + '%"></i></div><div class="sub">' + (t >= ME.goal ? 'Goal met. ' : '') + 'Streak: ' + st + (st === 1 ? ' day' : ' days') + '</div></div></div>';
+function statsHtml(a, what) {
+  const st = (lab, num, bar, sub) => '<div class="st"><div class="lab">' + lab + '</div><div class="num">' + num + '</div>' + bar + '<div class="sub">' + sub + '</div></div>';
+  const bar = (p, g) => '<div class="bar' + (g ? ' g' : '') + '"><i style="width:' + p + '%"></i></div>';
+  return '<div class="stats three">'
+    + st('Attempted', pct(a.att, a.n) + '%', bar(pct(a.att, a.n)), a.att.toLocaleString() + ' of ' + plural(a.n, 'question'))
+    + st('Accuracy', a.att ? pct(a.ok, a.att) + '%' : '–', bar(pct(a.ok, a.att), 1), a.att ? 'on your latest tries' : 'Answer a few to see this')
+    + (what === 'set' ? st('Mistakes to fix', a.wrong, bar(pct(a.wrong, a.att)).replace('bar"', 'bar b"'), a.wrong ? 'wrong on your latest try' : 'none open')
+      : st('Sets mastered', a.mast, bar(pct(a.mast, a.sets), 1), 'of ' + plural(a.sets, 'set') + ', at ' + ME.mastery + '% or more')) + '</div>';
 }
 function goBar(kind, id, a) {
   const size = LS.get('size', '20'), pick = LS.get('pick', 'new');
-  return '<div class="go"><label>Questions<select id="gSize">' + [['10', '10'], ['20', '20'], ['50', '50'], ['0', 'All']].map(([v, t]) => '<option value="' + v + '"' + (v === size ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>'
-    + '<label>Pick<select id="gPick">' + [['new', 'New first'], ['wrong', 'Mistakes only'], ['flagged', 'Flagged only'], ['all', 'All']].map(([v, t]) => '<option value="' + v + '"' + (v === pick ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>'
-    + '<span class="sp"></span><a class="btn" href="#mistakes' + (kind === 'all' ? '' : '-' + kind[0] + '-' + id) + '">Review mistakes</a><button type="button" id="gWrong"' + (a.wrong ? '' : ' disabled') + '>Practise mistakes (' + a.wrong + ')</button>'
-    + '<button type="button" class="pri" id="gGo" data-kind="' + kind + '" data-id="' + id + '"' + (a.n ? '' : ' disabled') + '>Practise' + (kind === 'folder' ? ' this folder' : kind === 'all' ? ' everything' : '') + '</button></div>';
+  return '<div class="go"><button type="button" class="pri" id="gGo" data-kind="' + kind + '" data-id="' + id + '"' + (a.n ? '' : ' disabled') + '>Practise' + (kind === 'folder' ? ' this folder' : kind === 'all' ? ' everything' : ' this set') + '</button>'
+    + '<label>Questions<select id="gSize">' + [['10', '10'], ['20', '20'], ['50', '50'], ['0', 'All']].map(([v, t]) => '<option value="' + v + '"' + (v === size ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>'
+    + '<label>Which ones<select id="gPick">' + [['new', 'New first'], ['wrong', 'Mistakes only'], ['flagged', 'Flagged only'], ['all', 'Any, mixed']].map(([v, t]) => '<option value="' + v + '"' + (v === pick ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>'
+    + '<span class="sp"></span>' + (a.wrong ? '<a href="#mistakes' + (kind === 'all' ? '' : '-' + kind[0] + '-' + id) + '">See ' + plural(a.wrong, 'mistake') + '</a>' : '') + '</div>';
 }
+// Admin tools stay folded away so they don't sit between a learner and the questions.
+const mgrBox = (what, inner, open) => '<details class="mgr"' + (open || LS.get('mgOpen', false) ? ' open' : '') + '><summary>Manage this ' + what + '</summary><div class="mgrIn">' + inner + '</div></details>';
+$('main').addEventListener('toggle', (e) => { if (e.target.matches('details.mgr')) LS.set('mgOpen', e.target.open); }, true);
 function bindGo() {
   const g = $('gGo'); if (!g) return;
   $('gSize').onchange = (e) => LS.set('size', e.target.value);
   $('gPick').onchange = (e) => LS.set('pick', e.target.value);
-  const run = (pick) => startPractice(g.dataset.kind, +g.dataset.id, pick, +$('gSize').value);
-  g.onclick = () => run($('gPick').value);
-  $('gWrong').onclick = () => run('wrong');
+  g.onclick = () => startPractice(g.dataset.kind, +g.dataset.id, $('gPick').value, +$('gSize').value, g);
 }
-function crumbs(fid, extra) {
+function crumbs(fid) {
   const p = pathOf(fid);
-  return '<div class="crumb"><a href="#">Home</a>' + p.map((f) => ' / <a href="#f-' + f.id + '">' + esc(f.name) + '</a>').join('') + (extra ? ' / <span>' + esc(extra) + '</span>' : '') + '</div>';
+  return '<div class="crumb"><a href="#">Home</a>' + p.map((f) => ' / <a href="#f-' + f.id + '">' + esc(f.name) + '</a>').join('') + '</div>';
 }
-function childCards(fid) {
+function childCards(fid, still) {
   const fs = (KIDS[fid ?? 0] || []).filter(visibleFolder), ss = fid ? (SETS_IN[fid] || []).filter((s) => mgrOn() || s.published) : [];
-  const mv = (kind, id, i, len) => mgrOn() ? '<span class="mv"><button type="button" class="sm" data-mv="' + kind + ':' + id + ':-1"' + (i ? '' : ' disabled') + ' aria-label="Move up">↑</button><button type="button" class="sm" data-mv="' + kind + ':' + id + ':1"' + (i < len - 1 ? '' : ' disabled') + ' aria-label="Move down">↓</button></span>' : '';
+  const mv = (kind, id, i, len) => mgrOn() && !still ? '<span class="mv"><button type="button" class="sm" data-mv="' + kind + ':' + id + ':-1"' + (i ? '' : ' disabled') + ' aria-label="Move up">↑</button><button type="button" class="sm" data-mv="' + kind + ':' + id + ':1"' + (i < len - 1 ? '' : ' disabled') + ' aria-label="Move down">↓</button></span>' : '';
   let h = '';
   if (fs.length) {
     h += '<div class="cards">' + fs.map((f, i) => {
       const a = agg(f.id);
-      return '<div class="card"><div class="top"><span class="ic">Folder</span><a class="tt" href="#f-' + f.id + '" style="color:inherit">' + esc(f.name) + '</a>' + mv('f', f.id, i, fs.length) + '</div>'
+      return '<div class="card"><a class="tt" href="#f-' + f.id + '">' + esc(f.name) + '</a>'
         + '<div class="bar' + (a.sets && a.mast === a.sets ? ' g' : '') + '"><i style="width:' + pct(a.att, a.n) + '%"></i></div>'
-        + '<div class="meta"><span>' + a.sets + ' sets · ' + a.att + '/' + a.n + ' attempted</span><span>' + (a.att ? pct(a.ok, a.att) + '% accuracy' : 'Not started') + '</span></div></div>';
+        + '<div class="meta"><span>' + (a.att ? a.att + ' of ' + plural(a.n, 'question') : plural(a.n, 'question')) + '</span><span>' + (a.att ? pct(a.ok, a.att) + '% right' : 'Not started') + '</span></div>' + mv('f', f.id, i, fs.length) + '</div>';
     }).join('') + '</div>';
   }
   if (ss.length) {
-    h += (fs.length ? '<h2 class="sec">Practice sets</h2>' : '') + '<div class="cards">' + ss.map((s, i) => {
+    h += (fs.length && fid ? '<h2 class="sec">Practice sets</h2>' : '') + '<div class="cards">' + ss.map((s, i) => {
       const x = sst(s);
-      return '<div class="card"><div class="top"><span class="ic">Set</span><a class="tt" href="#s-' + s.id + '" style="color:inherit">' + esc(s.title) + '</a>' + (x.mast ? '<span class="tag ok">Mastered</span>' : '') + (s.published ? '' : '<span class="tag draft">Draft</span>') + mv('s', s.id, i, ss.length) + '</div>'
+      return '<div class="card"><a class="tt" href="#s-' + s.id + '">' + esc(s.title) + '</a>'
         + '<div class="bar' + (x.mast ? ' g' : '') + '"><i style="width:' + pct(x.att, x.n) + '%"></i></div>'
-        + '<div class="meta"><span>' + x.att + '/' + x.n + ' attempted</span><span>' + (x.att ? pct(x.ok, x.att) + '% accuracy' : 'Not started') + '</span></div></div>';
+        + '<div class="meta"><span>' + (x.att ? x.att + ' of ' + plural(x.n, 'question') : plural(x.n, 'question')) + '</span><span>' + (x.att ? pct(x.ok, x.att) + '% right' : 'Not started') + '</span></div>'
+        + (x.mast || !s.published ? '<div class="row">' + (x.mast ? '<span class="tag ok">✓ Mastered</span>' : '') + (s.published ? '' : '<span class="tag draft">Draft</span>') + '</div>' : '') + mv('s', s.id, i, ss.length) + '</div>';
     }).join('') + '</div>';
   }
   return h;
@@ -284,7 +295,7 @@ function bindMoves(fid) {
 
 function viewHome() {
   const a = allAgg();
-  let h = '<div class="vh"><h1>Hi ' + esc(ME.name || '') + '</h1></div>';
+  let h = '<h1 class="sr">Home</h1>';
   const kids = (KIDS[0] || []).filter(visibleFolder);
   if (!kids.length) {
     h += '<div class="empty"><h2>' + (mgrOn() ? 'Build your course' : 'Nothing to practise yet') + '</h2><p class="mute">'
@@ -294,22 +305,40 @@ function viewHome() {
     $('hNew') && ($('hNew').onclick = () => newFolder(null));
     return;
   }
-  h += statsHtml(a, ' questions') + goBar('all', 0, a) + heatHtml(true);
-  if (mgrOn()) h += '<div class="row" style="margin-bottom:14px"><button type="button" id="hNew">+ New top-level folder</button></div>';
-  h += childCards(null);
+  // One course: show its modules straight away instead of a lone folder card.
+  const solo = kids.length === 1 && (KIDS[kids[0].id] || []).some(visibleFolder) ? kids[0].id : null;
+  h += heroHtml(a)
+    + '<details class="own"' + (LS.get('own', false) ? ' open' : '') + '><summary>Build your own session</summary>' + goBar('all', 0, a) + '</details>'
+    + '<div class="secHead"><h2 class="sec">' + (solo ? esc(FBY[solo].name) : 'Your courses') + '</h2>' + (solo ? '<a href="#f-' + solo + '">Open course</a>' : '') + '</div>' + childCards(solo, !!solo)
+    + '<h2 class="sec">Your practice</h2>' + heatHtml(true) + statsHtml(a);
   $('main').innerHTML = h;
-  bindGo(); bindMoves(null); bindHeat();
-  $('hNew') && ($('hNew').onclick = () => newFolder(null));
+  bindGo(); bindMoves(solo); bindHeat();
+  $('main').querySelector('.own').addEventListener('toggle', (e) => LS.set('own', e.target.open));
+  $('main').querySelectorAll('[data-go]').forEach((b) => b.onclick = () => { const [k, id, p] = b.dataset.go.split(':'); startPractice(k, +id, p, +LS.get('size', '20') || 20, b); });
+}
+// The set to carry on with: the last one practised, else one already started, else the first untouched one.
+function nextSet() {
+  const open = scopeSets('').filter((x) => x.attempted < x.total);
+  return open.find((x) => x.id === LS.get('last', 0)) || open.find((x) => x.attempted) || open[0];
+}
+function heroHtml(a) {
+  const t = DAILY[today()] || 0, left = Math.max(0, ME.goal - t), si = streakInfo(), nx = nextSet();
+  const act = (go, pri, small, big, sub) => '<button type="button" class="act' + (pri ? ' pri' : '') + '" data-go="' + go + '"><span class="al">' + small + '</span><strong>' + big + '</strong><span class="as">' + sub + '</span></button>';
+  const cont = nx && act('set:' + nx.id + ':new', true, nx.attempted ? 'Continue' : 'Start next', esc(nx.title), esc(pathOf(nx.folder_id).slice(-1)[0].name) + ' · ' + plural(nx.total - nx.attempted, 'question') + ' left');
+  const fix = a.wrong && act('all:0:wrong', !nx, 'Fix mistakes', plural(a.wrong, 'open mistake'), 'Fixing one earns up to 15 XP');
+  const fl = a.fl && act('all:0:flagged', false, 'Revise', plural(a.fl, 'flagged question'), 'The ones you bookmarked');
+  return '<section class="hero"><div class="goal"><div class="gring" style="--p:' + Math.min(100, pct(t, ME.goal)) + '" role="img" aria-label="' + t + ' of ' + ME.goal + ' questions today"><span><b>' + t + '</b>of ' + ME.goal + '</span></div><div><h2>'
+    + (left ? (t ? left + ' to go today' : 'Ready for today, ' + esc((ME.name || '').split(' ')[0]) + '?') : 'Goal met today') + '</h2><p>'
+    + (left ? (si.cur ? 'Answer ' + left + (t ? ' more' : '') + ' to keep your ' + si.cur + '-day streak.' : 'Answer ' + left + (t ? ' more' : '') + ' to start a streak.') : 'Your streak is ' + plural(si.cur, 'day') + '. Anything more is a bonus.') + '</p></div></div>'
+    + '<div class="acts">' + [cont, fix, fl].filter(Boolean).join('') + '</div></section>';
 }
 
 function viewFolder(fid) {
   const f = FBY[fid], a = agg(fid);
-  let h = crumbs(f.parent_id, f.name);
+  let h = crumbs(f.parent_id);
   h += '<div class="vh"><h1>' + esc(f.name) + '</h1></div>';
-  if (mgrOn()) {
-    h += '<div class="mgr"><h3>Manager view</h3><div class="row"><button type="button" id="mSub">+ Subfolder</button><button type="button" id="mSet">+ Practice set</button><button type="button" id="mRen">Rename</button><button type="button" id="mMove">Move</button><button type="button" class="danger" id="mDel">Delete folder</button></div></div>';
-  }
-  h += statsHtml(a, ' in this folder') + goBar('folder', fid, a);
+  h += statsHtml(a) + goBar('folder', fid, a);
+  if (mgrOn()) h += mgrBox('folder', '<div class="row"><button type="button" id="mSub">+ Subfolder</button><button type="button" id="mSet">+ Practice set</button><button type="button" id="mRen">Rename</button><button type="button" id="mMove">Move</button><span class="sp"></span><button type="button" class="danger" id="mDel">Delete folder</button></div>', !a.sets);
   const kids = childCards(fid);
   h += kids || '<div class="empty"><p class="mute">' + (mgrOn() ? 'This folder is empty. Add a subfolder or a practice set above.' : 'Nothing published here yet.') + '</p></div>';
   $('main').innerHTML = h;
@@ -331,15 +360,14 @@ function folderOptions(exclude) {
 let QCACHE = {};
 async function viewSet(sid) {
   const s = SBY[sid], x = sst(s);
-  let h = crumbs(s.folder_id, s.title) + '<div class="vh"><h1>' + esc(s.title) + '</h1>' + (x.mast ? '<span class="tag ok">Mastered</span>' : '') + (s.published ? '' : '<span class="tag draft">Draft: students can\'t see this</span>') + '</div>';
+  let h = crumbs(s.folder_id) + '<div class="vh"><h1>' + esc(s.title) + '</h1>' + (x.mast ? '<span class="tag ok">Mastered</span>' : '') + (s.published ? '' : '<span class="tag draft">Draft: students can\'t see this</span>') + '</div>';
   if (s.description) h += '<p class="desc">' + esc(s.description) + '</p>';
-  h += statsHtml(x, ' in this set') + goBar('set', sid, x);
+  h += statsHtml(x, 'set') + goBar('set', sid, x);
   if (mgrOn()) {
-    h += '<div class="mgr"><h3>Manager view</h3>'
-      + '<div class="row"><label class="chk"><input type="checkbox" id="mPub"' + (s.published ? ' checked' : '') + '> Published (students can see it)</label></div>'
+    h += mgrBox('set', '<div class="row"><label class="chk"><input type="checkbox" id="mPub"' + (s.published ? ' checked' : '') + '> Published (students can see it)</label></div>'
       + '<div class="row"><label class="chk"><input type="checkbox" id="mShQ"' + (s.shuffle_q ? ' checked' : '') + '> Shuffle questions</label><label class="chk"><input type="checkbox" id="mShO"' + (s.shuffle_o ? ' checked' : '') + '> Shuffle answer options</label></div>'
-      + '<div class="row"><button type="button" class="pri" id="mUp">Upload Excel</button><button type="button" id="mAdd">+ Add question</button><button type="button" id="mEd">Edit title</button><button type="button" id="mMove">Move</button><button type="button" class="danger" id="mDel">Delete set</button></div></div>'
-      + '<h2 class="sec">Questions (' + s.total + ')</h2><div id="qlist" class="qlist"><p class="mute">Loading…</p></div>';
+      + '<div class="row"><button type="button" class="pri" id="mUp">Upload Excel</button><button type="button" id="mAdd">+ Add question</button><button type="button" id="mEd">Edit title</button><button type="button" id="mMove">Move</button><span class="sp"></span><button type="button" class="danger" id="mDel">Delete set</button></div>', !s.total)
+      + '<section class="qwrap"><h2 class="sec">Questions (' + s.total + ')</h2><div id="qlist" class="qlist"><p class="mute">Loading…</p></div></section>';
   }
   $('main').innerHTML = h;
   bindGo();
@@ -373,7 +401,7 @@ async function viewStudents() {
   try {
     const { users, total } = await api('GET', '/admin/users');
     const fmt = (t) => (t ? new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) : '–');
-    let h = '<div class="vh"><h1>Learners</h1></div><p class="mute">' + users.filter((u) => u.role === 'student').length + ' student(s). ' + total + ' published questions. Students forget passwords: use Reset to give them a temporary one.</p>'
+    let h = '<div class="vh"><h1>Learners</h1></div><p class="mute">' + plural(users.filter((u) => u.role === 'student').length, 'student') + ', ' + plural(total, 'published question') + '. If someone forgets their password, use Reset to give them a temporary one.</p>'
       + '<div class="scroll"><table><thead><tr><th>Name</th><th>Email</th><th>Attempted</th><th>Accuracy</th><th>Last 7 days</th><th>Last active</th><th></th></tr></thead><tbody>'
       + users.map((u) => '<tr><td>' + esc(u.name) + (u.role === 'admin' ? ' <span class="tag ok">Admin</span>' : '') + (u.active ? '' : ' <span class="tag draft">Off</span>') + '</td><td>' + esc(u.email) + '</td><td>' + u.attempted + (total ? ' (' + pct(u.attempted, total) + '%)' : '') + '</td><td>' + (u.attempted ? pct(u.correct, u.attempted) + '%' : '–') + '</td><td>' + u.week + '</td><td>' + fmt(u.last_active) + '</td><td>'
         + (u.id === ME.id ? '' : '<div class="row" style="flex-wrap:nowrap"><button type="button" class="sm" data-rs="' + u.id + '">Reset password</button><button type="button" class="sm" data-ac="' + u.id + ':' + (u.active ? 0 : 1) + '">' + (u.active ? 'Turn off' : 'Turn on') + '</button><button type="button" class="sm danger" data-du="' + u.id + '">Delete</button></div>') + '</td></tr>').join('')
@@ -477,14 +505,17 @@ function viewProgress() {
 }
 
 function viewAccount() {
-  $('main').innerHTML = '<div class="vh"><h1>Account</h1></div><p class="mute">' + esc(ME.email) + (isAdmin() ? ' · Admin' : '') + '</p>'
-    + '<form class="form" id="acc"><label>Name<input id="cName" maxlength="100" value="' + esc(ME.name) + '"></label>'
+  const th = LS.get('theme', '');
+  $('main').innerHTML = '<div class="vh"><h1>Account</h1><button type="button" id="out">Log out</button></div><p class="mute">' + esc(ME.email) + (isAdmin() ? ' · Admin' : '') + '</p>'
+    + '<div class="acct"><section class="panel"><h2>Name and goals</h2><form class="form" id="acc"><label>Name<input id="cName" maxlength="100" autocomplete="name" value="' + esc(ME.name) + '"></label>'
     + '<label>Daily goal (questions)<input id="cGoal" type="number" min="1" max="500" value="' + ME.goal + '"></label>'
-    + '<label>A set counts as mastered at accuracy of (%)<input id="cMas" type="number" min="50" max="100" value="' + ME.mastery + '"></label>'
-    + '<p class="small mute" style="margin:0">Mastered means every question in the set has been tried and your latest answers meet this accuracy.</p>'
-    + '<p class="err" id="cErr"></p><div class="row"><button class="pri" type="submit">Save</button></div></form>'
-    + '<h2 class="sec">Change password</h2><form class="form" id="pw"><label>Current password<input id="pOld" type="password" autocomplete="current-password"></label><label>New password (8+ characters)<input id="pNew" type="password" autocomplete="new-password" minlength="8"></label><p class="err" id="pErr"></p><div class="row"><button type="submit">Change password</button></div></form>'
-    + '<h2 class="sec">Other</h2><div class="row"><button type="button" id="out">Log out</button><button type="button" class="danger" id="wipe">Reset my progress</button></div>';
+    + '<label>Accuracy needed to master a set (%)<input id="cMas" type="number" min="50" max="100" value="' + ME.mastery + '" aria-describedby="masH"></label>'
+    + '<p class="small mute" id="masH" style="margin:0">You master a set once you\'ve tried every question and your latest answers reach this.</p>'
+    + '<p class="err" id="cErr" role="alert"></p><div class="row"><button class="pri" type="submit">Save changes</button></div></form></section>'
+    + '<section class="panel"><h2>Appearance</h2><fieldset class="seg"><legend class="sr">Theme</legend>' + [['', 'Same as device'], ['light', 'Light'], ['dark', 'Dark']].map(([v, t]) => '<label><input type="radio" name="theme" value="' + v + '"' + (v === th ? ' checked' : '') + '><span>' + t + '</span></label>').join('') + '</fieldset></section>'
+    + '<section class="panel"><h2>Change password</h2><form class="form" id="pw"><label>Current password<input id="pOld" type="password" autocomplete="current-password"></label><label>New password (8 or more characters)<input id="pNew" type="password" autocomplete="new-password" minlength="8"></label><p class="err" id="pErr" role="alert"></p><div class="row"><button type="submit">Change password</button></div></form></section>'
+    + '<section class="panel"><h2>Start over</h2><p class="mute">Erases your answers, streak, points and badges. The questions stay.</p><button type="button" class="danger" id="wipe">Reset my progress</button></section></div>';
+  $('main').querySelectorAll('[name=theme]').forEach((x) => x.onchange = () => { LS.set('theme', x.value); applyTheme(); });
   $('acc').onsubmit = async (e) => {
     e.preventDefault(); $('cErr').textContent = '';
     try { ME = (await api('PATCH', '/me', { name: $('cName').value, goal: +$('cGoal').value, mastery: +$('cMas').value })).me; toast('Saved'); render(); }
@@ -527,38 +558,36 @@ async function viewMistakes(scope) {
   if (!tabs.some((t) => t[0] === MTAB)) MTAB = 'wrong';
   const cnt = tabs.find((t) => t[0] === MTAB)[2];
   const where = scope ? (scope[0] === 'f' ? pathOf(+scope.slice(2)).map((f) => f.name).join(' / ') : SBY[scope.slice(2)].title) : 'everything';
+  const what = { wrong: 'mistakes', fixed: 'fixed questions', flagged: 'flagged questions' }[MTAB];
   let h = '<div class="vh"><h1>Mistakes</h1></div>'
-    + '<div class="go"><label style="flex:1;min-width:220px">Show<select id="mScope">' + scopeOptions(scope) + '</select></label>'
-    + '<button type="button" class="pri" id="mGo"' + (cnt ? '' : ' disabled') + '>Practise these (' + cnt + ')</button></div>'
-    + '<div class="stats"><div class="st"><div class="lab">Mistakes to fix</div><div class="num" style="color:var(--bad)">' + a.wrong + '</div><div class="sub">wrong on your latest try</div></div>'
-    + '<div class="st"><div class="lab">Fixed</div><div class="num" style="color:var(--ok)">' + a.fx + '</div><div class="sub">wrong before, right now</div></div>'
-    + '<div class="st"><div class="lab">Flagged</div><div class="num">' + a.fl + '</div><div class="sub">bookmarked for revision</div></div>'
-    + '<div class="st"><div class="lab">Accuracy</div><div class="num">' + (a.att ? pct(a.ok, a.att) + '%' : '–') + '</div><div class="bar g"><i style="width:' + pct(a.ok, a.att) + '%"></i></div><div class="sub">' + a.att + ' of ' + a.n + ' attempted</div></div></div>';
+    + '<div class="tabs2" role="tablist">' + tabs.map(([k, t, n]) => '<button type="button" role="tab" data-tab="' + k + '" aria-selected="' + (k === MTAB) + '">' + t + ' <span class="cnt">' + n + '</span></button>').join('') + '</div>'
+    + '<div class="go"><button type="button" class="pri" id="mGo"' + (cnt ? '' : ' disabled') + '>Practise ' + what + '</button><label class="grow">From<select id="mScope">' + scopeOptions(scope) + '</select></label></div>';
   // weak areas: sets with the most open mistakes
   const weak = sets.map((x) => ({ x, t: sst(x) })).filter((r) => r.t.wrong > 0).sort((p, q) => q.t.wrong - p.t.wrong || p.t.ok / p.t.att - q.t.ok / q.t.att);
-  if (sets.length > 1) {
-    h += '<h2 class="sec">Weak areas</h2>' + (weak.length
-      ? '<div class="scroll"><table class="weak"><thead><tr><th>Practice set</th><th>Mistakes</th><th>Accuracy</th><th>Attempted</th><th></th></tr></thead><tbody>'
-        + weak.slice(0, LS.get('weakAll', false) ? 999 : 8).map(({ x, t }) => '<tr><td><a href="#mistakes-s-' + x.id + '">' + esc(x.title) + '</a><div class="small mute">' + esc(pathOf(x.folder_id).map((f) => f.name).join(' / ')) + '</div></td><td><b style="color:var(--bad)">' + t.wrong + '</b></td><td>'
-          + pct(t.ok, t.att) + '%<div class="bar g" style="width:80px"><i style="width:' + pct(t.ok, t.att) + '%"></i></div></td><td>' + t.att + '/' + t.n + '</td><td><button type="button" class="sm" data-pw="' + x.id + '">Practise</button></td></tr>').join('')
-        + '</tbody></table></div>' + (weak.length > 8 ? '<button type="button" class="sm" id="wAll" style="margin-top:8px">' + (LS.get('weakAll', false) ? 'Show top 8' : 'Show all ' + weak.length) + '</button>' : '')
+  if (sets.length > 1 && MTAB === 'wrong') {
+    h += '<h2 class="sec">Weakest sets</h2>' + (weak.length
+      ? '<div class="scroll"><table class="weak"><thead><tr><th>Practice set</th><th>Mistakes</th><th>Accuracy</th><th></th></tr></thead><tbody>'
+        + weak.slice(0, LS.get('weakAll', false) ? 999 : 5).map(({ x, t }) => '<tr><td><a href="#mistakes-s-' + x.id + '">' + esc(x.title) + '</a><div class="small mute">' + esc(pathOf(x.folder_id).map((f) => f.name).join(' / ')) + '</div></td><td><b style="color:var(--bad)">' + t.wrong + '</b></td><td>'
+          + pct(t.ok, t.att) + '%<div class="bar g" style="width:80px"><i style="width:' + pct(t.ok, t.att) + '%"></i></div></td><td><button type="button" class="sm" data-pw="' + x.id + '">Practise</button></td></tr>').join('')
+        + '</tbody></table></div>' + (weak.length > 5 ? '<button type="button" class="sm" id="wAll" style="margin-top:8px">' + (LS.get('weakAll', false) ? 'Show top 5' : 'Show all ' + weak.length) + '</button>' : '')
       : '<p class="mute">No open mistakes here. Nice work.</p>');
   }
-  h += '<div class="tabs2" role="tablist">' + tabs.map(([k, t, n]) => '<button type="button" role="tab" data-tab="' + k + '" aria-selected="' + (k === MTAB) + '">' + t + ' (' + n + ')</button>').join('') + '</div>'
+  h += '<h2 class="sec">' + { wrong: 'Questions to fix', fixed: 'Fixed', flagged: 'Flagged' }[MTAB] + '</h2>'
     + '<div id="rList" class="qlist"><p class="mute">Loading…</p></div>';
   $('main').innerHTML = h;
   const sc = scope ? scope.replace('-', '=').replace('f=', 'folder=').replace('s=', 'set=') : '';
   $('mScope').onchange = (e) => { location.hash = '#mistakes' + (e.target.value ? '-' + e.target.value : ''); };
   $('main').querySelectorAll('[data-tab]').forEach((b) => b.onclick = () => { MTAB = b.dataset.tab; LS.set('mtab', MTAB); viewMistakes(scope); });
-  $('mGo').onclick = () => startPractice(scope ? (scope[0] === 'f' ? 'folder' : 'set') : 'all', scope ? +scope.slice(2) : 0, MTAB, +LS.get('size', '20'));
-  $('main').querySelectorAll('[data-pw]').forEach((b) => b.onclick = () => startPractice('set', +b.dataset.pw, 'wrong', +LS.get('size', '20')));
+  $('mGo').onclick = () => startPractice(scope ? (scope[0] === 'f' ? 'folder' : 'set') : 'all', scope ? +scope.slice(2) : 0, MTAB, +LS.get('size', '20'), $('mGo'));
+  $('main').querySelectorAll('[data-pw]').forEach((b) => b.onclick = () => startPractice('set', +b.dataset.pw, 'wrong', +LS.get('size', '20'), b));
   $('wAll') && ($('wAll').onclick = () => { LS.set('weakAll', !LS.get('weakAll', false)); viewMistakes(scope); });
   try {
     const { items, total } = await api('GET', '/review?kind=' + MTAB + (sc ? '&' + sc : ''));
     if (location.hash.slice(1) !== 'mistakes' + (scope ? '-' + scope : '') || !$('rList')) return;
     const fmt = (t) => (t ? new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) : '');
     const empty = { wrong: 'No open mistakes here.', fixed: 'Nothing fixed yet. Mistakes you later answer correctly show up here.', flagged: 'No flagged questions. Tap ☆ Flag while practising to bookmark one.' }[MTAB];
-    $('rList').innerHTML = items.length ? (total > items.length ? '<p class="small mute">Showing the latest ' + items.length + ' of ' + total + '.</p>' : '') + items.map((it) => {
+    let shown = 20;
+    const draw = () => { $('rList').innerHTML = items.length ? items.slice(0, shown).map((it) => {
       const x = SBY[it.set_id];
       const opts = it.o.map((o, k) => {
         const yours = it.choice === k;
@@ -568,19 +597,20 @@ async function viewMistakes(scope) {
       }).join('');
       return '<div class="qi" data-q="' + it.id + '"><div class="small mute" style="margin-bottom:6px">' + (x ? '<a href="#s-' + x.id + '">' + esc(x.title) + '</a> · ' : '')
         + (it.tries ? 'tried ' + it.tries + '×, right ' + it.right + '×' : 'not tried yet') + (it.at ? ' · ' + fmt(it.at) : '') + '</div>'
-        + '<p>' + esc(it.q) + '</p><ol>' + opts + '</ol>'
+        + '<p>' + esc(it.q) + '</p><details class="rev"><summary>Show answer</summary><ol>' + opts + '</ol>'
         + (it.tries && it.choice == null && !it.last ? '<div class="small mute" style="margin-bottom:6px">Your answer wasn\'t recorded (answered before this update).</div>' : '')
-        + (it.e ? '<div class="ex">' + esc(it.e) + '</div>' : '')
+        + (it.e ? '<div class="ex">' + esc(it.e) + '</div>' : '') + '</details>'
         + '<div class="row"><button type="button" class="sm flag' + (it.flagged ? ' on' : '') + '" data-fl="' + it.id + '" aria-pressed="' + !!it.flagged + '">' + (it.flagged ? '★ Flagged' : '☆ Flag') + '</button></div></div>';
-    }).join('') : '<div class="empty"><p class="mute">' + empty + '</p></div>';
-    $('rList').onclick = (e) => { const b = e.target.closest('[data-fl]'); if (b) { const it = items.find((q) => q.id === +b.dataset.fl); toggleFlag(it, b); } };
+    }).join('') + (shown < items.length ? '<button type="button" id="rMore">Show more (' + (items.length - shown) + ' left)</button>' : total > items.length ? '<p class="small mute">These are the latest ' + items.length + ' of ' + total + '.</p>' : '') : '<div class="empty"><p class="mute">' + empty + '</p></div>'; };
+    draw();
+    $('rList').onclick = (e) => { if (e.target.id === 'rMore') { const first = shown; shown += 20; const y = $('main').scrollTop; draw(); $('main').scrollTop = y; $('rList').children[first]?.querySelector('summary')?.focus({ preventScroll: true }); return; } const b = e.target.closest('[data-fl]'); if (b) { const it = items.find((q) => q.id === +b.dataset.fl); toggleFlag(it, b); } };
   } catch (e) { if ($('rList')) $('rList').innerHTML = '<p class="err">' + esc(e.message) + '</p>'; }
 }
 
 /* ================= dialogs ================= */
-let dlgDone = null;
-function openDlg(title, html) { $('dlgH').textContent = title; $('dlgB').innerHTML = html; $('ov').classList.remove('hide'); setTimeout(() => $('dlgB').querySelector('input,textarea,select,button')?.focus(), 30); }
-function closeDlg() { $('ov').classList.add('hide'); $('dlgB').innerHTML = ''; dlgDone = null; }
+let dlgDone = null, dlgFrom = null;
+function openDlg(title, html) { if ($('ov').classList.contains('hide')) dlgFrom = document.activeElement; $('shell').inert = true; $('dlgH').textContent = title; $('dlgB').innerHTML = html; $('ov').classList.remove('hide'); setTimeout(() => $('dlgB').querySelector('input,textarea,select,button')?.focus(), 30); }
+function closeDlg() { $('ov').classList.add('hide'); $('dlgB').innerHTML = ''; dlgDone = null; $('shell').inert = !$('prac').classList.contains('hide'); if (dlgFrom?.isConnected) dlgFrom.focus(); }
 $('ov').addEventListener('mousedown', (e) => { if (e.target === $('ov')) closeDlg(); });
 
 // Generic form. fields: [{id,label,type,value,options}]; onSubmit(values) then reload + rerender.
@@ -725,19 +755,22 @@ function uploadDlg(sid) {
 /* ================= practice ================= */
 let S = null;
 function shuffled(n) { const a = [...Array(n).keys()]; for (let i = n - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
-async function startPractice(kind, id, pick, size) {
+async function startPractice(kind, id, pick, size, btn) {
   const qs = kind === 'set' ? 'set=' + id : kind === 'folder' ? 'folder=' + id : 'all=1';
+  if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true'); }
   try {
     const { items } = await api('GET', '/practice?' + qs + '&pick=' + pick + '&size=' + size);
     if (!items.length) { toast({ wrong: 'No mistakes to retry here.', flagged: 'No flagged questions here.', fixed: 'No fixed mistakes here.' }[pick] || 'No questions here yet.'); return; }
     const title = kind === 'set' ? SBY[id].title : kind === 'folder' ? pathOf(id).map((f) => f.name).join(' / ') : 'Everything';
-    begin(title, items);
-  } catch (e) { toast(e.message); }
+    if (kind === 'set') LS.set('last', id);
+    begin(title, items, { kind, id, pick, size });
+  } catch (e) { toast(e.message); } finally { if (btn) { btn.disabled = false; btn.removeAttribute('aria-busy'); } }
 }
-function begin(title, items) {
+function begin(title, items, again) {
   items.forEach((it) => { it.ord = it.shuffle_o ? shuffled(it.o.length) : [...it.o.keys()]; });
-  S = { title, items, i: 0, pick: items.map(() => null), t0: Date.now(), xp: 0, run: 0, xp0: sumDays((d) => d.xp), met0: (DAILY[today()] || 0) >= ME.goal, saves: [] };
-  $('prac').classList.remove('hide');
+  if ($('prac').classList.contains('hide')) history.pushState({ prac: 1 }, ''); // so the phone's Back button ends the session
+  S = { title, items, again, i: 0, pick: items.map(() => null), t0: Date.now(), xp: 0, run: 0, xp0: sumDays((d) => d.xp), met0: (DAILY[today()] || 0) >= ME.goal, saves: [] };
+  $('prac').classList.remove('hide'); $('shell').inert = true; $('prac').scrollTop = 0;
   showQ();
 }
 function showQ() {
@@ -745,7 +778,7 @@ function showQ() {
   const it = S.items[S.i], ch = S.pick[S.i];
   const done = S.pick.filter((p) => p != null).length, right = S.items.filter((x, i) => S.pick[i] === x.a).length;
   $('pPath').textContent = S.title;
-  $('pScore').textContent = right + ' / ' + done + ' right' + (S.run >= 3 ? ' · ' + S.run + ' in a row' : '');
+  $('pScore').textContent = !done ? '' : right + ' / ' + done + ' right' + (S.run >= 3 ? ' · ' + S.run + ' in a row' : '');
   $('pBar').style.width = (done / S.items.length) * 100 + '%';
   const set = SBY[it.set_id];
   $('pIdx').textContent = 'Question ' + (S.i + 1) + ' of ' + S.items.length + (set && S.title !== set.title ? ' · ' + set.title : '') + (it.skips && ch == null ? ' · skipped earlier' : '');
@@ -756,7 +789,7 @@ function showQ() {
   // it.ord maps display position -> original option index
   $('pOpts').innerHTML = it.ord.map((oi, pos) => {
     let c = ''; if (ch != null) { if (oi === it.a) c = ' ok'; else if (oi === ch) c = ' bad'; }
-    return '<button type="button" class="opt' + c + '" data-i="' + oi + '"' + (ch != null ? ' disabled' : '') + '><b>' + L[pos] + '</b><span>' + esc(it.o[oi]) + '</span></button>';
+    return '<button type="button" class="opt' + c + '" data-i="' + oi + '"' + (ch != null ? ' disabled' : '') + '><b>' + L[pos] + '</b><span>' + esc(it.o[oi]) + '</span>' + (ch == null ? '' : oi === it.a ? '<em>✓ ' + (oi === ch ? 'Your answer' : 'Correct') + '</em>' : oi === ch ? '<em>✗ Your answer</em>' : '') + '</button>';
   }).join('');
   const ex = $('pEx');
   if (ch != null) {
@@ -764,6 +797,7 @@ function showQ() {
     ex.innerHTML = '<strong>' + (ok ? 'Correct' : 'Not quite. The answer is ' + L[it.ord.indexOf(it.a)]) + '</strong>' + esc(it.e || 'No explanation given for this question.');
     $('pNext').classList.remove('hide'); $('pNext').textContent = S.i < S.items.length - 1 ? 'Next question' : 'See results';
     $('pNext').focus({ preventScroll: true });
+    ex.scrollIntoView({ block: 'nearest' });
   } else { ex.className = 'hide'; $('pNext').classList.add('hide'); }
 }
 function answer(oi) {
@@ -827,7 +861,10 @@ function finish() {
   const left = S.pick.filter((p) => p == null).length, flagged = S.items.filter((x) => x.flagged).length;
   $('dTxt').textContent = right + ' of ' + done.length + ' right in about ' + min + ' min.' + (left ? ' ' + left + ' not answered.' : '') + (flagged ? ' ' + flagged + ' flagged.' : '') + ' Today: ' + (DAILY[today()] || 0) + ' of ' + ME.goal + ' questions.';
   S.miss = done.filter((x) => x.p !== x.it.a).map((x) => x.it);
-  $('dRetry').disabled = !S.miss.length;
+  $('dRetry').classList.toggle('hide', !S.miss.length); $('dRetry').textContent = 'Retry ' + plural(S.miss.length, 'missed question');
+  $('dMore').classList.toggle('pri', !S.miss.length);
+  $('dMiss').innerHTML = S.miss.length ? '<h3>What you missed</h3>' + S.miss.map((it) => '<details class="qi"><summary>' + esc(it.q) + '</summary><p class="right">✓ ' + esc(it.o[it.a]) + '</p>' + (it.e ? '<div class="ex">' + esc(it.e) + '</div>' : '') + '</details>').join('') : '';
+  $('prac').scrollTop = 0;
   $('dGame').innerHTML = '';
   rewards(S, done.length >= 10 && right === done.length && !left);
 }
@@ -843,14 +880,19 @@ async function rewards(sess, perfect) {
   $('dGame').innerHTML = (sess.xp ? '<div class="xp"><b>+' + sess.xp + ' XP</b><div class="bar"><i style="width:' + pct(lv.xp - lv.from, lv.to - lv.from) + '%"></i></div><span class="small mute">Level ' + lv.lv + ' · ' + (lv.to - lv.xp).toLocaleString() + ' XP to level ' + (lv.lv + 1) + '</span></div>' : '')
     + out.map((x) => '<p class="win">' + esc(x) + '</p>').join('');
 }
-function exitPractice() {
-  if (S && S.pick.some((p) => p != null) && $('pDone').classList.contains('hide')) { finish(); return; }
-  S = null; $('prac').classList.add('hide'); render();
+// First press ends the session and shows the result; the next one leaves. Both go through browser history.
+const midway = () => S && S.pick.some((p) => p != null) && $('pDone').classList.contains('hide');
+function exitPractice() { if (midway()) finish(); else history.back(); }
+addEventListener('popstate', () => {
+  if ($('prac').classList.contains('hide')) return;
+  if (midway()) { history.pushState({ prac: 1 }, ''); finish(); return; }
+  S = null; $('prac').classList.add('hide'); $('shell').inert = false; render();
   load().then(render).catch(() => {});
-}
+});
+$('dMore').onclick = async (e) => { const { again, saves } = S, b = e.target; b.disabled = true; await Promise.allSettled(saves); b.disabled = false; startPractice(again.kind, again.id, again.pick, again.size, b); };
 $('pOpts').onclick = (e) => { const b = e.target.closest('[data-i]'); if (b) answer(+b.dataset.i); };
 $('pNext').onclick = next; $('pSkip').onclick = skip; $('pFlag').onclick = () => S && toggleFlag(S.items[S.i], $('pFlag')); $('pExit').onclick = exitPractice; $('dBack').onclick = exitPractice;
-$('dRetry').onclick = () => { const items = S.miss.map((x) => ({ ...x })); for (let i = items.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [items[i], items[j]] = [items[j], items[i]]; } begin(S.title + ' · retry', items); };
+$('dRetry').onclick = () => { const items = S.miss.map((x) => ({ ...x })); for (let i = items.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [items[i], items[j]] = [items[j], items[i]]; } begin(S.title.replace(/ · retry$/, '') + ' · retry', items, S.again); };
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') { if (!$('ov').classList.contains('hide')) closeDlg(); else document.body.classList.remove('menu'); return; }
   if (!S || $('prac').classList.contains('hide') || e.ctrlKey || e.metaKey || e.altKey) return;
@@ -866,9 +908,19 @@ document.addEventListener('keydown', (e) => {
 
 /* ================= boot ================= */
 (async () => {
+  setTab(false);
   try { CFG = Object.assign(CFG, await api('GET', '/config')); } catch { /* use defaults */ }
   document.title = CFG.appName;
   document.querySelectorAll('.appName').forEach((el) => { el.textContent = CFG.appName; });
-  try { await enter(); } catch { setTab(false); showAuth(); }
+  const slow = setTimeout(() => { $('bootT').textContent = 'Waking up the server. This can take a few seconds.'; }, 2500);
+  const start = async () => {
+    try { await enter(); }
+    catch (e) {
+      if (!$('auth').classList.contains('hide')) { setTab(false); return; } // not logged in
+      $('bootT').textContent = e.message; $('bootR').classList.remove('hide');
+    } finally { clearTimeout(slow); }
+  };
+  $('bootR').onclick = () => { $('bootR').classList.add('hide'); $('bootT').textContent = 'Loading your course…'; start(); };
+  start();
 })();
 }

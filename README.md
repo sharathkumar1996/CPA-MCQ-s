@@ -38,7 +38,7 @@ You don't need to create tables: the app creates them on its first request.
 
 ## 3. Build your course
 
-1. Turn on **Manager view** (top right).
+1. Turn on **Manager view** (bottom of the left sidebar; on a phone, tap the menu icon first). Rename, move, delete and reorder are under **Manage this folder** or **Manage this set**.
 2. **+ Folder** → e.g. `Enrolled Agent`. Inside it, **+ Subfolder** → `Part-3` → `Ch-1` …
 3. In a folder, **+ Practice set** → e.g. `Unit-1 Tax Return Preparer`.
 4. In the set, **Upload Excel** (use `public/template.xlsx`, also downloadable from the upload dialog) or **+ Add question**.
